@@ -411,6 +411,61 @@ class TestReconciliation(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual((abc_inc[0], abc_inc[1], abc_inc[2]), ("其他收入", "退款", 23514))
 
+    def test_verified_bank_enrichment_and_partial_refund_rerun_zero_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "t.db")
+            with LedgerStore(db) as store:
+                self._ingest(
+                    store, "spdb", "浦发信用卡", "spdb_credit",
+                    [StatementPeriod("2026-05-01", "2026-05-31", "2026-05")],
+                    [
+                        RawRecord(1, "spdb_credit", "浦发信用卡", "2026-05-10", direction="OUT", amount_cents=20000, raw_sign=1, card_last4="0001", product_desc="支付宝-商户A"),
+                        RawRecord(2, "spdb_credit", "浦发信用卡", "2026-05-12", direction="IN", amount_cents=5000, raw_sign=-1, card_last4="0001", product_desc="支付宝-商户A退款"),
+                    ],
+                )
+                self._ingest(
+                    store, "ali", "余额宝", "alipay",
+                    [StatementPeriod("2026-05-01", "2026-05-31")],
+                    [
+                        RawRecord(1, "alipay", "余额宝", "2026-05-10", direction="OUT", amount_cents=20000, raw_sign=-1, order_id="B_O1", card_last4="0001", payment_method="浦发银行信用卡(0001)", raw_status="交易成功", counterparty="商户A"),
+                        RawRecord(2, "alipay", "余额宝", "2026-05-12", direction="NEUTRAL", amount_cents=5000, raw_sign=1, order_id="B_O1_R1", parent_order_id="B_O1", card_last4="0001", payment_method="浦发银行信用卡(0001)", raw_status="退款成功", raw_category="退款"),
+                    ],
+                )
+                Reconciler(store).run()
+                b = store.create_import_batch("2026-05", os.path.join(tmp, "out_may"))
+                self.assertEqual(b["entry_count"], 1)
+                self.assertEqual(b["expense_cents"], 15000)
+                store.mark_batch_pending_verify(b["batch_id"])
+                store.verify_batch(b["batch_id"])
+
+                # 批次 VERIFIED 后重跑：不得新增 PENDING 分录，也不得把旧钱包单/旧退款打回 NEEDS_REVIEW
+                rep1 = Reconciler(store).run()
+                self.assertEqual(rep1["unprocessed"], 0)
+                self.assertEqual(rep1["dispositions"].get("NEEDS_REVIEW", 0), 0)
+                self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE export_status='PENDING'").fetchone()[0], 0)
+                self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE export_status='VERIFIED'").fetchone()[0], 1)
+
+                # 次月针对同一笔已冻结银行原单收到一笔全新退款 -> 仍须准确进入 NEEDS_REVIEW
+                self._ingest(
+                    store, "spdb2", "浦发信用卡", "spdb_credit",
+                    [StatementPeriod("2026-06-01", "2026-06-30", "2026-06")],
+                    [
+                        RawRecord(1, "spdb_credit", "浦发信用卡", "2026-06-05", direction="IN", amount_cents=3000, raw_sign=-1, card_last4="0001", product_desc="支付宝-商户A退款2"),
+                    ],
+                )
+                self._ingest(
+                    store, "ali2", "余额宝", "alipay",
+                    [StatementPeriod("2026-06-01", "2026-06-30")],
+                    [
+                        RawRecord(1, "alipay", "余额宝", "2026-06-05", direction="NEUTRAL", amount_cents=3000, raw_sign=1, order_id="B_O1_R2", parent_order_id="B_O1", card_last4="0001", payment_method="浦发银行信用卡(0001)", raw_status="退款成功", raw_category="退款"),
+                    ],
+                )
+                rep2 = Reconciler(store).run()
+                self.assertEqual(rep2["unprocessed"], 0)
+                new_bank_rf = store.conn.execute("SELECT reconcile_disposition FROM business_events WHERE product_desc='支付宝-商户A退款2'").fetchone()[0]
+                self.assertEqual(new_bank_rf, "NEEDS_REVIEW")
+                self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE export_status='PENDING'").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

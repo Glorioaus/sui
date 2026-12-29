@@ -342,7 +342,7 @@ class AlipayParser(BaseParser):
             if "退款" in text:
                 return "其他收入", "退款"
             if "转账" in text:
-                return "其他收入", "支付宝转账收入"
+                return "其他收入", "意外来钱"
             if "余额宝" in text or "理财" in text:
                 return "职业收入", "余额宝收入"
         else:

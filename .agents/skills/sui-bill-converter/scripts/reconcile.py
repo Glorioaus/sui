@@ -193,7 +193,24 @@ class Reconciler:
             """
         ).fetchall()
         self.frozen_entry_keys = {r["entry_dedup_key"] for r in frozen_rows}
-        frozen_gids = {r["match_group_id"] for r in frozen_rows if r["match_group_id"] is not None}
+        frozen_primary_eids: set[int] = {r["primary_event_id"] for r in frozen_rows if r["primary_event_id"] is not None}
+        frozen_gids: set[int] = {r["match_group_id"] for r in frozen_rows if r["match_group_id"] is not None}
+
+        # 一并保留主事件已冻结的非跨月关联组（CHANNEL_ENRICH / REFUND_CHAIN / INTERNAL_TRANSFER）
+        # 避免已核对的银行卡消费在重跑时丢失历史富化与退款冲抵组
+        if frozen_primary_eids:
+            ph_p = ",".join("?" for _ in frozen_primary_eids)
+            for r in self.conn.execute(
+                f"""
+                SELECT DISTINCT mg.id
+                FROM match_groups mg
+                JOIN match_members mm ON mm.group_id = mg.id
+                WHERE mm.event_id IN ({ph_p})
+                  AND mg.group_type NOT IN ('COLLECTIVE_TRAVEL', 'SPLIT_SETTLEMENT')
+                """,
+                tuple(frozen_primary_eids),
+            ).fetchall():
+                frozen_gids.add(r[0])
 
         if frozen_gids:
             placeholders = ",".join("?" for _ in frozen_gids)
@@ -205,7 +222,7 @@ class Reconciler:
             self.conn.execute("DELETE FROM match_groups")
 
         # 冻结事件集合：所有冻结分录的 primary_event_id + 非跨月多笔型冻结组的全部 match_members
-        frozen_eids: set[int] = {r["primary_event_id"] for r in frozen_rows if r["primary_event_id"] is not None}
+        frozen_eids: set[int] = set(frozen_primary_eids)
         if frozen_gids:
             placeholders = ",".join("?" for _ in frozen_gids)
             single_gids = [
@@ -564,6 +581,18 @@ class Reconciler:
             # ---------------- Phase C — 人工已确认决策（SPLIT_SETTLEMENT / LINK_WALLET_TO_BANK 等） ----------------
             wallet_to_bank_id: Dict[int, int] = {}
             enriched_bank_ids: set[int] = set()
+            # 预热已冻结保留的 CHANNEL_ENRICH 映射（确保次月新退款仍能定位已冻结银行原单）
+            for r in self.conn.execute(
+                """
+                SELECT mw.event_id AS wid, mb.event_id AS bid
+                FROM match_groups mg
+                JOIN match_members mw ON mw.group_id = mg.id AND mw.member_role = 'WALLET_ORDER'
+                JOIN match_members mb ON mb.group_id = mg.id AND mb.member_role = 'PRIMARY_DEDUCTION'
+                WHERE mg.group_type = 'CHANNEL_ENRICH'
+                """
+            ).fetchall():
+                wallet_to_bank_id[r["wid"]] = r["bid"]
+                enriched_bank_ids.add(r["bid"])
             for dec in decisions:
                 dtype = dec["decision_type"]
                 payload = json.loads(dec["payload_json"])
@@ -1362,9 +1391,23 @@ class Reconciler:
                         used_ids.add(rf["id"])
                         stats["alipay_refunds"]["linked_bank_only"] += 1
                     else:
-                        mark(rf["id"], "NEEDS_REVIEW", f"父单已定位，但 {bank_acct} 出账区间未见对应退回行")
-                        used_ids.add(rf["id"])
-                        stats["alipay_refunds"]["linked_bank_missing"] += 1
+                        # 若对应的银行退回行本身已被核对冻结入账（如历史原单独立退回），不再重复报未找到
+                        frozen_b_refs = [
+                            b for b in events
+                            if b["id"] in self.frozen_eids
+                            and b["account_name"] == bank_acct
+                            and b["direction"] == "IN"
+                            and b["amount_cents"] == rf["amount_cents"]
+                            and _refund_date_match(b, rf["tx_date"])
+                        ]
+                        if frozen_b_refs:
+                            mark(rf["id"], "ENRICHED_BANK_TX", "对应银行端退回记录已核对入账，防止双计")
+                            used_ids.add(rf["id"])
+                            stats["alipay_refunds"]["linked_bank_only"] += 1
+                        else:
+                            mark(rf["id"], "NEEDS_REVIEW", f"父单已定位，但 {bank_acct} 出账区间未见对应退回行")
+                            used_ids.add(rf["id"])
+                            stats["alipay_refunds"]["linked_bank_missing"] += 1
                     continue
 
                 # 钱包端退款
@@ -1423,8 +1466,20 @@ class Reconciler:
                             mark(rf["id"], "ENRICHED_BANK_TX", f"已绑定 {bank_acct} 退回，不在微信重复计收入")
                             stats["wechat_refunds"]["bank_linked"] += 1
                         else:
-                            mark(rf["id"], "NEEDS_REVIEW", f"微信银行卡退款在 {bank_acct} 未找到退回行")
-                            stats["wechat_refunds"]["bank_missing"] += 1
+                            frozen_b_refs = [
+                                b for b in events
+                                if b["id"] in self.frozen_eids
+                                and b["account_name"] == bank_acct
+                                and b["direction"] == "IN"
+                                and b["amount_cents"] == rf["amount_cents"]
+                                and _refund_date_match(b, rf["tx_date"])
+                            ]
+                            if frozen_b_refs:
+                                mark(rf["id"], "ENRICHED_BANK_TX", f"对应 {bank_acct} 退回已核对入账，不在微信重复计收入")
+                                stats["wechat_refunds"]["bank_linked"] += 1
+                            else:
+                                mark(rf["id"], "NEEDS_REVIEW", f"微信银行卡退款在 {bank_acct} 未找到退回行")
+                                stats["wechat_refunds"]["bank_missing"] += 1
                     used_ids.add(rf["id"])
                     continue
 

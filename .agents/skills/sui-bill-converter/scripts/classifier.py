@@ -148,10 +148,7 @@ class Classifier:
             if "红包" in text:
                 return "其他收入", "抢红包"
             if "转账" in text:
-                if institution == "wechat":
-                    return "其他收入", "微信转账收入"
-                if institution == "alipay":
-                    return "其他收入", "支付宝转账收入"
+                return "其他收入", "意外来钱"
             if "退款" in text or "退还" in text:
                 return "其他收入", "退款"
             return None

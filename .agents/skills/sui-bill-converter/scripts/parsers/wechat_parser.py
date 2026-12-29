@@ -291,7 +291,7 @@ class WeChatParser(BaseParser):
             if "退款" in text:
                 return "其他收入", "退款"
             if "转账" in text:
-                return "其他收入", "微信转账收入"
+                return "其他收入", "意外来钱"
         else:
             if "红包" in text or "转账" in text:
                 return "人情往来", "送礼请客"
