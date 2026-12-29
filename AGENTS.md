@@ -10,7 +10,6 @@
   - `config/`：随手记权威账户与两级分类白名单（`accounts.json`、`category_mapping.json`、`category_mapping_income.json`）
   - `references/`：按需读取的银行与规则参考文档
 - `tests/`：单元测试套件（纯虚构合成数据）
-- `docs/`：架构评审与升级实施计划
 - `input/`、`data/`、`output/`：本地私密目录（均已被 `.gitignore` 忽略）
 
 ## Common Commands
