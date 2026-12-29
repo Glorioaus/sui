@@ -20,7 +20,8 @@
     {"id": 17, "name": "家庭使用", "type": "virtual"},
     {"id": 18, "name": "应收款项", "type": "asset"},
     {"id": 19, "name": "基金", "type": "investment"},
-    {"id": 20, "name": "股票账户", "type": "investment"}
+    {"id": 20, "name": "股票账户", "type": "investment"},
+    {"id": 21, "name": "财产险", "type": "insurance"}
   ],
   "type_labels": {
     "cash": "现金",
@@ -30,6 +31,7 @@
     "virtual": "虚拟账户",
     "liability": "负债",
     "asset": "资产",
-    "investment": "投资"
+    "investment": "投资",
+    "insurance": "保险"
   }
 }
