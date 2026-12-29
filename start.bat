@@ -35,7 +35,7 @@ if %errorlevel% neq 0 (
 
 REM 检查依赖是否安装
 echo 🛠️  检查依赖...
-pip list --format=freeze | findstr /i "openpyxl pandas xlrd pdfplumber" >nul
+pip list --format=freeze | findstr /i "openpyxl pandas xlrd pdfplumber cryptography" >nul
 if %errorlevel% neq 0 (
     echo 📥 安装依赖包...
     pip install -r requirements.txt
@@ -50,9 +50,9 @@ if %errorlevel% neq 0 (
 echo ========================================
 echo ✅ 环境准备完成！
 echo 📖 使用说明：
-echo   - 处理单个文件：python src/main.py input/xxx.csv output/
-echo   - 批量处理：python src/main.py input/ output/
-echo   - 查看帮助：python src/main.py --help
+echo   - 月度预览：python .agents/skills/sui-bill-converter/scripts/cli.py monthly-run --month 2026-05
+echo   - 查看状态：python .agents/skills/sui-bill-converter/scripts/cli.py status
+echo   - 查看帮助：python .agents/skills/sui-bill-converter/scripts/cli.py --help
 echo ========================================
 
 REM 保持窗口打开

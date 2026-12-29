@@ -1,0 +1,4 @@
+interface:
+  display_name: "随手记自动记账助手"
+  short_description: "无损入库、全局对账、月度预览与加密备份银行/微信/支付宝账单。"
+  default_prompt: "使用 $sui-bill-converter 执行本月账单增量入库、全局对账并生成随手记导入预览报告。"

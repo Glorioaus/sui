@@ -1,4 +1,4 @@
-<#
+﻿<#
 随手记账单转换工具 - PowerShell快速启动脚本
 自动处理虚拟环境创建、激活和依赖安装
 #>
@@ -44,7 +44,7 @@ Write-Host "✅ 虚拟环境已激活: $env:VIRTUAL_ENV" -ForegroundColor Green
 # 检查依赖是否安装
 Write-Host "🛠️  检查依赖..." -ForegroundColor Yellow
 try {
-    $requiredPackages = @("openpyxl", "pandas", "xlrd", "pdfplumber")
+    $requiredPackages = @("openpyxl", "pandas", "xlrd", "pdfplumber", "cryptography")
     $installedPackages = pip list --format=freeze | ForEach-Object { $_.Split('==')[0].ToLower() }
     $missingPackages = @()
 
@@ -75,9 +75,9 @@ try {
 Write-Host "=======================================" -ForegroundColor Cyan
 Write-Host "✅ 环境准备完成！" -ForegroundColor Green
 Write-Host "📖 使用说明：" -ForegroundColor Cyan
-Write-Host "  - 处理单个文件：python src/main.py input/xxx.csv output/" -ForegroundColor Gray
-Write-Host "  - 批量处理：python src/main.py input/ output/" -ForegroundColor Gray
-Write-Host "  - 查看帮助：python src/main.py --help" -ForegroundColor Gray
+Write-Host "  - 月度预览：python .agents/skills/sui-bill-converter/scripts/cli.py monthly-run --month 2026-05" -ForegroundColor Gray
+Write-Host "  - 查看状态：python .agents/skills/sui-bill-converter/scripts/cli.py status" -ForegroundColor Gray
+Write-Host "  - 查看帮助：python .agents/skills/sui-bill-converter/scripts/cli.py --help" -ForegroundColor Gray
 Write-Host "=======================================" -ForegroundColor Cyan
 
 # 保持窗口打开
