@@ -32,6 +32,8 @@ python .agents/skills/sui-bill-converter/scripts/cli.py monthly-run --month 2026
 7. **正式导入前后锁定**：
    - 上传前：`cli.py mark-submitting --batch-id <id> --db data/sui_ledger.db`（校验 Excel SHA-256）
    - 核实后：`cli.py verify-batch --batch-id <id> --db data/sui_ledger.db`（若有缺失行传 `--missing-ids`）
+   - 清理历史区间时，严禁误删历史 `平账` / `余额变更` 类转账；
+   - 正式导入完成后，除核对收支总额与流水条数外，必核各储蓄卡/信用卡余额与银行账单末笔余额一致；
    - 若本地需重算已导月份：先快照备份再执行 `cli.py unfreeze --months YYYY-MM,... --db data/sui_ledger.db`
 
 ### 本地加密快照备份与恢复

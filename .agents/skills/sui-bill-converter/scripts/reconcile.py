@@ -1226,8 +1226,13 @@ class Reconciler:
                 if e["account_name"] in CREDIT_ACCOUNTS
                 and e["direction"] == "IN"
                 and e["id"] not in used_ids
-                and "还款" in (e["product_desc"] or "")
-                and "还款日" not in (e["product_desc"] or "")
+                and (
+                    ("还款" in (e["product_desc"] or "") and "还款日" not in (e["product_desc"] or ""))
+                    or (
+                        "银联入账" in (e["product_desc"] or "")
+                        and any(k in (e["product_desc"] or "") for k in ("马燥", "1970", "银联代付"))
+                    )
+                )
             ]
             for rep in cc_reps:
                 cc_acct = rep["account_name"]
@@ -1255,6 +1260,8 @@ class Reconciler:
                         if "还款" in text or "跨行" in text:
                             score += 2
                         if (e["raw_category"] or "") in DEBIT_TRANSFER_OUT_SUMMARIES or "还款" in (e["raw_category"] or ""):
+                            score += 1
+                        elif (e["raw_category"] or "") == "消费" and "马燥" in text and e["id"] not in enriched_bank_ids:
                             score += 1
                         cands.append((score, -abs(_d_diff(e["tx_date"], rep["tx_date"])), e))
                     elif e["institution"] == "alipay" and e["direction"] in ("OUT", "NEUTRAL") and "还款" in text and "信用卡" in text:
@@ -1608,7 +1615,7 @@ class Reconciler:
                 and e["account_name"] in DEBIT_ACCOUNTS
                 and e["direction"] == "OUT"
                 and self_owner_name in ((e.get("counterparty") or "") + " " + (e.get("product_desc") or ""))
-                and not any(k in (e["product_desc"] or "") for k in ("按揭", "房贷", "贷款", "个贷", "信用卡"))
+                and not any(k in (e["product_desc"] or "") for k in ("个贷", "信用卡"))
             ]
             self_ins = [
                 e for e in events

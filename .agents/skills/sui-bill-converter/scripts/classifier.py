@@ -45,7 +45,7 @@ class Classifier:
         return {item["name"] for item in data.get("accounts", [])}
 
     def load_learned_rules(self, conn: sqlite3.Connection) -> None:
-        rows = conn.execute(
+        cur = conn.execute(
             """
             SELECT id, match_field, pattern, direction, account_filter,
                    action_type, category_l1, category_l2, target_account
@@ -59,8 +59,9 @@ class Classifier:
                 END,
                 id ASC
             """
-        ).fetchall()
-        self.learned_rules = [dict(r) for r in rows]
+        )
+        cols = [d[0] for d in cur.description]
+        self.learned_rules = [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def is_valid_account(self, account_name: str) -> bool:
         return bool(account_name) and account_name in self.accounts
@@ -150,10 +151,10 @@ class Classifier:
                 return "张颖转入", "其他"
             if any(k in text for k in self.GIFT_KEYWORDS):
                 return "其他收入", "礼金收入"
+            if any(k in text for k in ("闲鱼", "极氪积分", "极氪极分", "卖二手")):
+                return "其他收入", "卖二手回血"
             if "红包" in text:
                 return "其他收入", "抢红包"
-            if any(k in text for k in ("闲鱼", "极氪积分", "卖二手")):
-                return "其他收入", "卖二手回血"
             if "转账" in text:
                 return "其他收入", "意外来钱"
             if "退款" in text or "退还" in text:
@@ -196,7 +197,9 @@ class Classifier:
             "ai订阅", "codex", "gemini", "claude", "chatgpt", "deepseek", "深度求索", "智谱",
         )):
             return "休闲娱乐", "会员"
-        # 餐饮
+        # 餐饮（水果类优先于宽泛外卖/闪购词）
+        if any(k in text for k in ("榴莲", "水果", "果园", "鲜果", "果业")):
+            return "食品酒水", "水果零食"
         has_meal_word = any(k in text for k in (
             "拉扎斯", "饿了么", "美团", "三快", "肯德基", "麦当劳", "kfc",
             "瑞幸", "manner", "coffee", "咖啡", "盒马", "叮咚", "买菜",
@@ -205,8 +208,6 @@ class Classifier:
         has_food_combo = "套餐" in text and not any(k in text for k in ("ai", "软件", "云", "流量", "话费", "宽带", "会员", "pro", "plus"))
         if has_meal_word or has_food_combo:
             return "食品酒水", "早午晚餐"
-        if any(k in text for k in ("榴莲", "水果", "果园")):
-            return "食品酒水", "水果零食"
         if any(k in text for k in ("茶业", "茶叶", "烟酒")):
             return "食品酒水", "烟酒茶"
         # 居家与公用事业
@@ -230,7 +231,7 @@ class Classifier:
         if any(k in text for k in ("滴滴", "高德", "打车", "出行")):
             return "行车交通", "打车租车"
         # 医疗（含社区卫生服务中心、妇儿医院与常见药品）
-        if any(k in text for k in ("药房", "药店", "大药房")) or re.search(r"片\s+\d+", text) or "片 " in text:
+        if any(k in text for k in ("药房", "药店", "大药房", "维生素")) or re.search(r"片\s+\d+", text) or "片 " in text:
             return "医疗保健", "药品费"
         if any(k in text for k in ("医院", "诊所", "妇幼", "妇女儿童医院", "卫生院", "卫生服务中心", "就医", "门诊")):
             return "医疗保健", "治疗费"

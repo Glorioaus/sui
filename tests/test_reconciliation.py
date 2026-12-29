@@ -576,6 +576,75 @@ class TestReconciliation(unittest.TestCase):
                     ("其他收入", "抢红包"),
                 )
 
+    def test_unionpay_cc_repay_and_self_transfer_with_loan_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "t.db")
+            with LedgerStore(db) as store:
+                self._ingest(
+                    store, "abc", "农业银行", "abc",
+                    [StatementPeriod("2026-05-01", "2026-05-31")],
+                    [
+                        RawRecord(1, "abc", "农业银行", "2026-05-10", direction="OUT", amount_cents=171205, raw_sign=1, raw_category="消费", product_desc="消费 马燥 X000000001"),
+                        RawRecord(2, "abc", "农业银行", "2026-05-12", direction="OUT", amount_cents=100000, raw_sign=1, raw_category="转支", product_desc="转支 马燥 E000000002 掌上银行 招商贷款利息"),
+                    ],
+                )
+                self._ingest(
+                    store, "spdb", "浦发信用卡", "spdb_credit",
+                    [StatementPeriod("2026-05-01", "2026-05-31", "2026-05")],
+                    [
+                        RawRecord(1, "spdb_credit", "浦发信用卡", "2026-05-10", direction="IN", amount_cents=171205, raw_sign=-1, product_desc="银联入账/马燥/6228****1970-银联代付"),
+                    ],
+                )
+                self._ingest(
+                    store, "cmb_debit", "招商储蓄卡", "cmb_debit",
+                    [StatementPeriod("2026-05-01", "2026-05-31")],
+                    [
+                        RawRecord(1, "cmb_debit", "招商储蓄卡", "2026-05-12", direction="IN", amount_cents=100000, raw_sign=1, raw_category="汇入汇款", counterparty="马燥 6228480000000001970", product_desc="汇入汇款 马燥"),
+                    ],
+                )
+
+                rep = Reconciler(store).run()
+                self.assertEqual(rep["unprocessed"], 0)
+                trs = store.conn.execute(
+                    "SELECT entry_type, account_from, account_to, amount_cents FROM ledger_entries ORDER BY entry_date, amount_cents"
+                ).fetchall()
+                self.assertEqual(
+                    [(r[0], r[1], r[2], r[3]) for r in trs],
+                    [
+                        ("转账", "农业银行", "浦发信用卡", 171205),
+                        ("转账", "农业银行", "招商储蓄卡", 100000),
+                    ],
+                )
+
+    def test_classifier_non_row_factory_and_new_keywords(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "t.db")
+            with LedgerStore(db):
+                pass
+            import sqlite3
+            raw_conn = sqlite3.connect(db)
+            try:
+                from classifier import Classifier
+                clf = Classifier(raw_conn)
+                self.assertEqual(
+                    clf.classify({"raw_category": "转账", "counterparty": "某买家", "product_desc": "极氪极分94折发红包"}, is_income=True)[:2],
+                    ("其他收入", "卖二手回血"),
+                )
+                self.assertEqual(
+                    clf.classify({"raw_category": "商户消费", "counterparty": "兄弟鲜果", "product_desc": "美团外卖"}, is_income=False)[:2],
+                    ("食品酒水", "水果零食"),
+                )
+                self.assertEqual(
+                    clf.classify({"raw_category": "商户消费", "counterparty": "某果业", "product_desc": "淘宝闪购"}, is_income=False)[:2],
+                    ("食品酒水", "水果零食"),
+                )
+                self.assertEqual(
+                    clf.classify({"raw_category": "商户消费", "counterparty": "某店铺", "product_desc": "复合维生素b片"}, is_income=False)[:2],
+                    ("医疗保健", "药品费"),
+                )
+            finally:
+                raw_conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
