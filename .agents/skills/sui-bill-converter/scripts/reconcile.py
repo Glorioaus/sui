@@ -45,13 +45,20 @@ def _d_diff(d1: str, d2: str) -> int:
 
 def _norm_merchant(text: str) -> str:
     s = (text or "").strip()
-    for p in (
-        "支付宝-支付宝-消费-", "支付宝－", "支付宝-", "财付通－", "财付通-",
-        "微信支付－", "微信支付-", "云闪付-", "Huawei Pay-",
-    ):
-        if s.startswith(p):
-            s = s[len(p):]
-            break
+    changed = True
+    prefixes = (
+        "支付宝-支付宝-消费-", "支付宝-支付宝-消费", "支付宝－", "支付宝-",
+        "财付通(银联云闪付)-", "财付通－", "财付通-",
+        "微信支付－", "微信支付-", "云闪付APP-", "云闪付APP－", "云闪付-",
+        "网银在线－", "网银在线-", "淘宝-", "Huawei Pay-",
+    )
+    while changed:
+        changed = False
+        for p in prefixes:
+            if s.startswith(p):
+                s = s[len(p):].strip()
+                changed = True
+                break
     s = re.sub(r"(退款|退货|撤销|跨行消费|消费)", "", s)
     s = re.sub(r"[\s\-－_]+", "", s).lower()
     return s
@@ -149,7 +156,7 @@ def compute_account_coverage(conn: sqlite3.Connection) -> Dict[str, AccountCover
 
 
 class Reconciler:
-    MULTI_MONTH_GROUP_TYPES = ("COLLECTIVE_TRAVEL", "SPLIT_SETTLEMENT")
+    MULTI_MONTH_GROUP_TYPES = ("COLLECTIVE_TRAVEL", "SPLIT_SETTLEMENT", "PASS_THROUGH_OFFSET")
 
     def __init__(self, store: LedgerStore, cutoff_date: str = "2026-05-01"):
         self.store = store
@@ -206,7 +213,7 @@ class Reconciler:
                 FROM match_groups mg
                 JOIN match_members mm ON mm.group_id = mg.id
                 WHERE mm.event_id IN ({ph_p})
-                  AND mg.group_type NOT IN ('COLLECTIVE_TRAVEL', 'SPLIT_SETTLEMENT')
+                  AND mg.group_type NOT IN ('COLLECTIVE_TRAVEL', 'SPLIT_SETTLEMENT', 'PASS_THROUGH_OFFSET')
                 """,
                 tuple(frozen_primary_eids),
             ).fetchall():
@@ -227,7 +234,7 @@ class Reconciler:
             placeholders = ",".join("?" for _ in frozen_gids)
             single_gids = [
                 r[0] for r in self.conn.execute(
-                    f"SELECT id FROM match_groups WHERE id IN ({placeholders}) AND group_type NOT IN ('COLLECTIVE_TRAVEL', 'SPLIT_SETTLEMENT')",
+                    f"SELECT id FROM match_groups WHERE id IN ({placeholders}) AND group_type NOT IN ('COLLECTIVE_TRAVEL', 'SPLIT_SETTLEMENT', 'PASS_THROUGH_OFFSET')",
                     tuple(frozen_gids),
                 ).fetchall()
             ]
@@ -356,6 +363,8 @@ class Reconciler:
             "transfers": Counter(),
             "wechat_refunds": Counter(),
             "merged_checkout": Counter(),
+            "installments": Counter(),
+            "direct_refunds": Counter(),
         }
 
         with self.conn:
@@ -371,6 +380,19 @@ class Reconciler:
             used_ids: set[int] = set(self.frozen_eids)
             refunded_cents: Dict[int, int] = defaultdict(int)
             refund_notes: Dict[int, List[str]] = defaultdict(list)
+
+            # 预建支付宝订单索引与被退款父单集合（支持 shopping-credit `*` 后缀）
+            alipay_by_oid: Dict[str, dict] = {
+                e["order_id"]: e for e in events if e["institution"] == "alipay" and e.get("order_id")
+            }
+            refunded_parent_oids: set[str] = set()
+            for e in events:
+                if e["institution"] == "alipay" and (e.get("raw_status") or "") == "退款成功":
+                    base_poid = (e.get("parent_order_id") or "").split("*")[0].strip()
+                    if base_poid and base_poid in alipay_by_oid:
+                        refunded_parent_oids.add(base_poid)
+            closed_refund_parent_eids: set[int] = set()
+            forced_income_category: Dict[int, Tuple[str, str, str]] = {}
 
             def mark(eid: int, status: str, note: str = "") -> None:
                 if eid in self.frozen_eids:
@@ -515,6 +537,16 @@ class Reconciler:
                 cat = e["raw_category"] or ""
                 pm = e["payment_method"] or ""
                 if status == "交易关闭" or (e["amount_cents"] == 0 and status != "退款成功"):
+                    # 支付宝全额退款后原父单状态会变成「交易关闭」：保留绑定银行卡者进入 Phase D，以便后续退款精确冲抵银行实扣
+                    if (
+                        status == "交易关闭"
+                        and e["amount_cents"] > 0
+                        and e["institution"] == "alipay"
+                        and e.get("order_id") in refunded_parent_oids
+                        and extract_bank_account_from_pm(pm) is not None
+                    ):
+                        closed_refund_parent_eids.add(eid)
+                        continue
                     mark(eid, "IGNORED_CLOSED", "交易关闭或零金额记录")
                     used_ids.add(eid)
                     continue
@@ -730,14 +762,206 @@ class Reconciler:
                         used_ids.add(pb_evt["id"])
                     mark(exp_id, "POSTED", "已按确认分摊拆分为本人支出与应收款项")
                     used_ids.add(exp_id)
+                elif dtype == "TRANSFER_EVENT":
+                    eid = int(payload["event_id"])
+                    if eid not in by_id or eid in used_ids:
+                        continue
+                    evt = by_id[eid]
+                    counter_acct = payload["counter_account"]
+                    if not self.classifier.is_valid_account(counter_acct):
+                        raise ValueError(f"TRANSFER_EVENT 目标/来源账户非法: {counter_acct}")
+                    if evt["direction"] == "IN":
+                        af, at = counter_acct, evt["account_name"]
+                    elif evt["direction"] == "OUT":
+                        af, at = evt["account_name"], counter_acct
+                    else:
+                        raise ValueError(f"TRANSFER_EVENT 不支持 NEUTRAL 事件: {eid}")
+                    self._insert_entry(
+                        dedup_key=f"tr:user:{dec['decision_key']}",
+                        entry_type="转账",
+                        entry_date=evt["tx_date"],
+                        account_from=af,
+                        account_to=at,
+                        amount_cents=evt["amount_cents"],
+                        classification_source="USER_CONFIRMED",
+                        primary_event_id=eid,
+                        merchant=(evt.get("counterparty") or "")[:64],
+                        note=dec.get("note") or f"人工确认转账 ({af}->{at})",
+                    )
+                    mark(eid, "MERGED_TRANSFER", dec.get("note") or f"人工确认转账 ({af}->{at})")
+                    used_ids.add(eid)
+                elif dtype == "OFFSET_GROUP":
+                    in_ids = [int(x) for x in payload.get("in_event_ids", [])]
+                    out_ids = [int(x) for x in payload.get("out_event_ids", [])]
+                    if not in_ids or not out_ids:
+                        raise ValueError(f"OFFSET_GROUP 必须同时包含 in_event_ids 与 out_event_ids: {dec['decision_key']}")
+                    if any(i not in by_id for i in in_ids + out_ids):
+                        raise ValueError(f"OFFSET_GROUP 存在未知 event_id: {dec['decision_key']}")
+                    in_evts = [by_id[i] for i in in_ids]
+                    out_evts = [by_id[i] for i in out_ids]
+                    for x in in_evts:
+                        if x["direction"] != "IN":
+                            raise ValueError(f"OFFSET_GROUP in_event 方向不是 IN: {x['id']}")
+                    for x in out_evts:
+                        if x["direction"] != "OUT":
+                            raise ValueError(f"OFFSET_GROUP out_event 方向不是 OUT: {x['id']}")
+
+                    sum_in = sum(x["amount_cents"] for x in in_evts)
+                    sum_out = sum(x["amount_cents"] for x in out_evts)
+                    all_accts = {x["account_name"] for x in in_evts + out_evts}
+                    bridge_acct = payload.get("bridge_account", "应收款项")
+                    if not self.classifier.is_valid_account(bridge_acct):
+                        raise ValueError(f"OFFSET_GROUP 中转账户非法: {bridge_acct}")
+
+                    all_keys = (
+                        [f"off:{dec['decision_key']}:in:{x['event_key']}" for x in in_evts]
+                        + [f"off:{dec['decision_key']}:out:{x['event_key']}" for x in out_evts]
+                        + [f"off:{dec['decision_key']}:rem"]
+                    )
+                    existing_gid = self._find_existing_frozen_group_id(all_keys)
+                    if existing_gid is None and any(x["id"] in used_ids for x in in_evts + out_evts):
+                        continue
+
+                    members = (
+                        [(x["id"], "OFFSET_IN", x["amount_cents"]) for x in in_evts]
+                        + [(x["id"], "OFFSET_OUT", x["amount_cents"]) for x in out_evts]
+                    )
+                    gid = self._ensure_group(
+                        "PASS_THROUGH_OFFSET",
+                        dec.get("note") or "人工确认走账/代垫报销/押金对冲",
+                        members,
+                        status="USER_CONFIRMED",
+                        existing_gid=existing_gid,
+                    )
+                    note_txt = dec.get("note") or "走账/代垫报销对冲（不计收支）"
+
+                    if len(all_accts) == 1 and sum_in == sum_out:
+                        for x in in_evts + out_evts:
+                            mark(x["id"], "OFFSET_BY_USER", note_txt)
+                            used_ids.add(x["id"])
+                    else:
+                        # 跨账户或存在红包/手续费微差：通过 bridge_account（默认应收款项）严格守恒
+                        rem_cents = sum_in - sum_out
+                        rem_l1 = payload.get("remainder_category_l1", "其他收入" if rem_cents > 0 else "其他杂项")
+                        rem_l2 = payload.get("remainder_category_l2", "抢红包" if rem_cents > 0 else "其他支出")
+
+                        for x in out_evts:
+                            self._insert_entry(
+                                dedup_key=f"off:{dec['decision_key']}:out:{x['event_key']}",
+                                entry_type="转账",
+                                entry_date=x["tx_date"],
+                                account_from=x["account_name"],
+                                account_to=bridge_acct,
+                                amount_cents=x["amount_cents"],
+                                classification_source="USER_CONFIRMED",
+                                primary_event_id=x["id"],
+                                match_group_id=gid,
+                                merchant=(x.get("counterparty") or "")[:64],
+                                note=f"{note_txt} [流出暂挂]",
+                            )
+                            mark(x["id"], "POSTED", f"{note_txt} ({x['account_name']}→{bridge_acct})")
+                            used_ids.add(x["id"])
+
+                        if rem_cents >= 0:
+                            remaining_to_bridge = sum_out
+                            for idx_in, x in enumerate(in_evts):
+                                if idx_in == len(in_evts) - 1 and rem_cents > 0:
+                                    bridge_part = min(x["amount_cents"], remaining_to_bridge)
+                                    extra_part = x["amount_cents"] - bridge_part
+                                    if bridge_part > 0:
+                                        self._insert_entry(
+                                            dedup_key=f"off:{dec['decision_key']}:in:{x['event_key']}",
+                                            entry_type="转账",
+                                            entry_date=x["tx_date"],
+                                            account_from=bridge_acct,
+                                            account_to=x["account_name"],
+                                            amount_cents=bridge_part,
+                                            classification_source="USER_CONFIRMED",
+                                            primary_event_id=x["id"],
+                                            match_group_id=gid,
+                                            merchant=(x.get("counterparty") or "")[:64],
+                                            note=f"{note_txt} [收回平账]",
+                                        )
+                                    if extra_part > 0:
+                                        self._insert_entry(
+                                            dedup_key=f"off:{dec['decision_key']}:rem",
+                                            entry_type="收入",
+                                            entry_date=x["tx_date"],
+                                            account_from=x["account_name"],
+                                            amount_cents=extra_part,
+                                            category_l1=rem_l1,
+                                            category_l2=rem_l2,
+                                            classification_source="USER_CONFIRMED",
+                                            primary_event_id=x["id"],
+                                            match_group_id=gid,
+                                            merchant=(x.get("counterparty") or "")[:64],
+                                            note=f"{note_txt} [红包/优惠差额结余]",
+                                        )
+                                    remaining_to_bridge -= bridge_part
+                                else:
+                                    bridge_part = min(x["amount_cents"], remaining_to_bridge)
+                                    self._insert_entry(
+                                        dedup_key=f"off:{dec['decision_key']}:in:{x['event_key']}",
+                                        entry_type="转账",
+                                        entry_date=x["tx_date"],
+                                        account_from=bridge_acct,
+                                        account_to=x["account_name"],
+                                        amount_cents=bridge_part,
+                                        classification_source="USER_CONFIRMED",
+                                        primary_event_id=x["id"],
+                                        match_group_id=gid,
+                                        merchant=(x.get("counterparty") or "")[:64],
+                                        note=f"{note_txt} [收回平账]",
+                                    )
+                                    remaining_to_bridge -= bridge_part
+                                mark(x["id"], "POSTED", f"{note_txt} ({bridge_acct}→{x['account_name']})")
+                                used_ids.add(x["id"])
+                        else:
+                            # sum_out > sum_in：收回部分平账，差额记真实净支出
+                            net_exp = -rem_cents
+                            for x in in_evts:
+                                self._insert_entry(
+                                    dedup_key=f"off:{dec['decision_key']}:in:{x['event_key']}",
+                                    entry_type="转账",
+                                    entry_date=x["tx_date"],
+                                    account_from=bridge_acct,
+                                    account_to=x["account_name"],
+                                    amount_cents=x["amount_cents"],
+                                    classification_source="USER_CONFIRMED",
+                                    primary_event_id=x["id"],
+                                    match_group_id=gid,
+                                    merchant=(x.get("counterparty") or "")[:64],
+                                    note=f"{note_txt} [收回平账]",
+                                )
+                                mark(x["id"], "POSTED", f"{note_txt} ({bridge_acct}→{x['account_name']})")
+                                used_ids.add(x["id"])
+                            self._insert_entry(
+                                dedup_key=f"off:{dec['decision_key']}:rem",
+                                entry_type="支出",
+                                entry_date=out_evts[0]["tx_date"],
+                                account_from=bridge_acct,
+                                amount_cents=net_exp,
+                                category_l1=rem_l1,
+                                category_l2=rem_l2,
+                                classification_source="USER_CONFIRMED",
+                                match_group_id=gid,
+                                note=f"{note_txt} [净承担差额]",
+                            )
 
             # ---------------- Phase D — 银行卡实扣与钱包订单关联 ----------------
-            alipay_by_oid: Dict[str, dict] = {
-                e["order_id"]: e for e in events if e["institution"] == "alipay" and e["order_id"]
-            }
             bank_outs_by_acct: Dict[str, List[dict]] = defaultdict(list)
+            offset_bank_out_ids: set[int] = set()
+            for r in self.conn.execute(
+                """
+                SELECT DISTINCT mm.event_id
+                FROM match_groups mg
+                JOIN match_members mm ON mm.group_id = mg.id
+                WHERE mg.group_type = 'PASS_THROUGH_OFFSET' AND mm.member_role = 'OFFSET_OUT'
+                """
+            ).fetchall():
+                offset_bank_out_ids.add(r[0])
             for e in events:
-                if e["account_name"] in BANK_ACCOUNTS and e["direction"] == "OUT" and e["id"] not in used_ids:
+                if e["account_name"] in BANK_ACCOUNTS and e["direction"] == "OUT" and (e["id"] not in used_ids or e["id"] in offset_bank_out_ids):
                     bank_outs_by_acct[e["account_name"]].append(e)
 
             wallet_bank_outs = [
@@ -878,6 +1102,10 @@ class Reconciler:
                         stats["spdb_combo"]["ambiguous_same_amount"] += 1
 
                 if not all_same_amt:
+                    if w["id"] in closed_refund_parent_eids:
+                        mark(w["id"], "IGNORED_CLOSED", "已全额退款关闭且银行端未扣款")
+                        used_ids.add(w["id"])
+                        continue
                     if w["tx_date"] < self.cutoff_date:
                         continue
                     note = "已出账范围内无同额扣款候选（不凭差额推断优惠）"
@@ -942,10 +1170,54 @@ class Reconciler:
                     stats["merged_checkout"]["bijection_orders"] += len(ws)
                 else:
                     for w_evt in ws:
+                        if w_evt["id"] in closed_refund_parent_eids:
+                            mark(w_evt["id"], "IGNORED_CLOSED", "已全额退款关闭且银行端未唯一扣款")
+                            used_ids.add(w_evt["id"])
+                            continue
                         if w_evt["tx_date"] < self.cutoff_date:
                             continue
                         mark(w_evt["id"], "NEEDS_REVIEW", "已出账范围内同额扣款候选不唯一，待核对")
                         used_ids.add(w_evt["id"])
+
+            # D3. 他人通过支付宝/微信直转银行卡镜像去重（如 "转账到银行卡-转账" 资金直达储蓄卡）
+            for w in events:
+                if w["id"] in used_ids:
+                    continue
+                if w["institution"] not in ("alipay", "wechat") or w["direction"] != "IN":
+                    continue
+                if (w.get("raw_status") or "") != "交易成功":
+                    continue
+                cat_w = w.get("raw_category") or ""
+                desc_w = w.get("product_desc") or ""
+                if "退款" in cat_w or "提现" in desc_w:
+                    continue
+                bank_acct = extract_bank_account_from_pm(w.get("payment_method") or "")
+                if not bank_acct or bank_acct not in DEBIT_ACCOUNTS:
+                    continue
+                b_in_hits = [
+                    b for b in events
+                    if b["account_name"] == bank_acct
+                    and b["direction"] == "IN"
+                    and b["amount_cents"] == w["amount_cents"]
+                    and abs(_d_diff(b["tx_date"], w["tx_date"])) <= 1
+                ]
+                if len(b_in_hits) == 1:
+                    b_evt = b_in_hits[0]
+                    if b_evt["id"] not in self.frozen_eids:
+                        self._create_group(
+                            "CHANNEL_ENRICH",
+                            f"直转银行卡镜像去重 ({w['account_name']} -> {bank_acct})",
+                            [(b_evt["id"], "PRIMARY_DEDUCTION", b_evt["amount_cents"]), (w["id"], "WALLET_ORDER", w["amount_cents"])],
+                        )
+                    mark(w["id"], "ENRICHED_BANK_TX", f"资金直达 {bank_acct}，仅在银行端入账防双计")
+                    used_ids.add(w["id"])
+                    stats["transfers"]["wallet_to_bank_mirror_dedup"] += 1
+
+            # 兜底：若已关闭的被退款支付宝父单仍在 Phase D 未处理（例如位于 GAP/AFTER_CUTOFF），直接归档 IGNORED_CLOSED
+            for ceid in closed_refund_parent_eids:
+                if ceid not in used_ids:
+                    mark(ceid, "IGNORED_CLOSED", "已全额退款关闭订单")
+                    used_ids.add(ceid)
 
             # ---------------- Phase E — 全向内部转账配对 ----------------
             # E1. 信用卡还款（储蓄卡/余额宝 -> 4 张信用卡，严禁红包误抵消）
@@ -998,6 +1270,14 @@ class Reconciler:
                 if len(cands) > 1 and (cands[1][0], cands[1][1]) == (best_score, best_dist):
                     continue
 
+                if rep["id"] in used_ids:
+                    continue
+                if f"tr:ccrep_out:{src['event_key']}" in self.frozen_entry_keys:
+                    mark(src["id"], "MERGED_TRANSFER", f"已冻结的信用卡还款转出至 {cc_acct}")
+                    mark(rep["id"], "MERGED_TRANSFER", f"已与冻结还款转出配对 ({src['account_name']})")
+                    used_ids.add(src["id"])
+                    used_ids.add(rep["id"])
+                    continue
                 gid = self._create_group(
                     "INTERNAL_TRANSFER",
                     f"信用卡还款 {src['account_name']} -> {cc_acct}",
@@ -1021,6 +1301,45 @@ class Reconciler:
                 mark(rep["id"], "MERGED_TRANSFER", f"已与 {src['account_name']} 还款转出配对")
                 used_ids.add(src["id"])
                 used_ids.add(rep["id"])
+
+            # E1b. 期末信用卡未出账还款单边识别（储蓄卡/支付宝明确备注 "还XX信用卡" 且对应卡处于 AFTER_CUTOFF）
+            cc_repay_targets = (
+                ("还浦发信用卡", "浦发信用卡"),
+                ("还建行信用卡", "建行信用卡"),
+                ("还建设银行信用卡", "建行信用卡"),
+                ("还招商信用卡", "招商信用卡"),
+                ("还招行信用卡", "招商信用卡"),
+                ("还中信信用卡", "中信信用卡"),
+            )
+            for e in events:
+                if e["id"] in used_ids or e["direction"] != "OUT" or e["tx_date"] < self.cutoff_date:
+                    continue
+                if e["account_name"] not in DEBIT_ACCOUNTS and e["institution"] != "alipay":
+                    continue
+                txt_rep = ((e.get("raw_category") or "") + " " + (e.get("counterparty") or "") + " " + (e.get("product_desc") or "")).replace(" ", "")
+                target_cc = None
+                for kw, cc_name in cc_repay_targets:
+                    if kw in txt_rep:
+                        target_cc = cc_name
+                        break
+                if not target_cc:
+                    continue
+                cov_cc = coverage.get(target_cc)
+                if cov_cc and cov_cc.classify_date(e["tx_date"]) == "AFTER_CUTOFF":
+                    self._insert_entry(
+                        dedup_key=f"tr:ccrep_out:{e['event_key']}",
+                        entry_type="转账",
+                        entry_date=e["tx_date"],
+                        account_from=e["account_name"],
+                        account_to=target_cc,
+                        amount_cents=e["amount_cents"],
+                        classification_source="RULE",
+                        primary_event_id=e["id"],
+                        note=f"信用卡还款 ({target_cc}，账单顺延)",
+                    )
+                    mark(e["id"], "MERGED_TRANSFER", f"信用卡未出账还款至 {target_cc}")
+                    used_ids.add(e["id"])
+                    stats["transfers"]["cc_repayment_unbilled"] += 1
 
             # E2. 储蓄卡充值微信零钱通（1对1合并，杜绝宁波->微信 4笔变8笔）
             wx_topups = [
@@ -1139,9 +1458,9 @@ class Reconciler:
             for e in events:
                 if e["id"] in used_ids or e["account_name"] not in DEBIT_ACCOUNTS or e["direction"] != "IN":
                     continue
-                cat = e["raw_category"] or ""
-                if "余额宝提现" in cat or "零钱通提现" in cat:
-                    src_wallet = "余额宝" if "余额宝" in cat else "微信"
+                txt_wd = (e["raw_category"] or "") + " " + (e["product_desc"] or "")
+                if any(k in txt_wd for k in ("余额宝提现", "余额宝转出到卡", "零钱通提现")):
+                    src_wallet = "余额宝" if "余额宝" in txt_wd else "微信"
                     if e["tx_date"] >= self.cutoff_date:
                         self._insert_entry(
                             dedup_key=f"tr:dwd:{e['event_key']}",
@@ -1158,7 +1477,7 @@ class Reconciler:
                     mark(e["id"], "MERGED_TRANSFER", f"{src_wallet}提现入账")
                     used_ids.add(e["id"])
 
-            # E4. 证券、理财/基金（含支付宝银行卡直购理财）、现金 ATM 存取
+            # E4. 证券、理财/基金（区分支付宝银行卡转入 vs 转出到银行卡）、现金 ATM 存取
             ali_bank_invests = [
                 e for e in events
                 if e["id"] not in used_ids
@@ -1169,40 +1488,77 @@ class Reconciler:
             ]
             for inv_e in ali_bank_invests:
                 bank_acct = extract_bank_account_from_pm(inv_e["payment_method"] or "")
-                target = "余额宝" if "余额宝" in ((inv_e["product_desc"] or "") + (inv_e["counterparty"] or "")) else "基金"
-                cands = [
-                    d for d in events
-                    if d["id"] not in used_ids
-                    and d["account_name"] == bank_acct
-                    and d["direction"] == "OUT"
-                    and d["amount_cents"] == inv_e["amount_cents"]
-                    and abs(_d_diff(d["tx_date"], inv_e["tx_date"])) <= 1
-                ]
-                if cands:
-                    src = cands[0]
-                    gid = self._create_group(
-                        "INTERNAL_TRANSFER",
-                        f"银行卡直购理财 {bank_acct} -> {target}",
-                        [(src["id"], "TRANSFER_OUT", src["amount_cents"]), (inv_e["id"], "WALLET_ORDER", inv_e["amount_cents"])],
-                    )
-                    if src["tx_date"] >= self.cutoff_date:
-                        self._insert_entry(
-                            dedup_key=f"tr:inv:{inv_e['event_key']}",
-                            entry_type="转账",
-                            entry_date=src["tx_date"],
-                            account_from=bank_acct,
-                            account_to=target,
-                            amount_cents=src["amount_cents"],
-                            classification_source="RULE",
-                            primary_event_id=src["id"],
-                            match_group_id=gid,
-                            note="银行卡购买理财/基金（非消费支出）",
+                desc_inv = (inv_e["product_desc"] or "") + " " + (inv_e["counterparty"] or "")
+                target = "余额宝" if "余额宝" in desc_inv else "基金"
+                is_withdraw = any(k in desc_inv for k in ("转出到银行卡", "转出到卡", "提现", "赎回"))
+                if is_withdraw:
+                    cands = [
+                        d for d in events
+                        if d["id"] not in used_ids
+                        and d["account_name"] == bank_acct
+                        and d["direction"] == "IN"
+                        and d["amount_cents"] == inv_e["amount_cents"]
+                        and -1 <= _d_diff(d["tx_date"], inv_e["tx_date"]) <= 2
+                    ]
+                    if cands:
+                        dst = cands[0]
+                        gid = self._create_group(
+                            "INTERNAL_TRANSFER",
+                            f"理财/余额宝转出到卡 {target} -> {bank_acct}",
+                            [(dst["id"], "TRANSFER_IN", dst["amount_cents"]), (inv_e["id"], "WALLET_ORDER", inv_e["amount_cents"])],
                         )
-                        stats["transfers"]["investment"] += 1
-                    mark(src["id"], "MERGED_TRANSFER", f"购买理财转入 {target}")
-                    mark(inv_e["id"], "ENRICHED_BANK_TX", f"已关联 {bank_acct} 理财扣款")
-                    used_ids.add(src["id"])
-                    used_ids.add(inv_e["id"])
+                        if dst["tx_date"] >= self.cutoff_date:
+                            self._insert_entry(
+                                dedup_key=f"tr:invwd:{inv_e['event_key']}",
+                                entry_type="转账",
+                                entry_date=dst["tx_date"],
+                                account_from=target,
+                                account_to=bank_acct,
+                                amount_cents=dst["amount_cents"],
+                                classification_source="RULE",
+                                primary_event_id=dst["id"],
+                                match_group_id=gid,
+                                note=f"{target}转出到{bank_acct}（不计收入）",
+                            )
+                            stats["transfers"]["wallet_withdraw"] += 1
+                        mark(dst["id"], "MERGED_TRANSFER", f"{target}提现入账")
+                        mark(inv_e["id"], "ENRICHED_BANK_TX", f"已关联 {bank_acct} 提现入账")
+                        used_ids.add(dst["id"])
+                        used_ids.add(inv_e["id"])
+                else:
+                    cands = [
+                        d for d in events
+                        if d["id"] not in used_ids
+                        and d["account_name"] == bank_acct
+                        and d["direction"] == "OUT"
+                        and d["amount_cents"] == inv_e["amount_cents"]
+                        and abs(_d_diff(d["tx_date"], inv_e["tx_date"])) <= 1
+                    ]
+                    if cands:
+                        src = cands[0]
+                        gid = self._create_group(
+                            "INTERNAL_TRANSFER",
+                            f"银行卡直购理财 {bank_acct} -> {target}",
+                            [(src["id"], "TRANSFER_OUT", src["amount_cents"]), (inv_e["id"], "WALLET_ORDER", inv_e["amount_cents"])],
+                        )
+                        if src["tx_date"] >= self.cutoff_date:
+                            self._insert_entry(
+                                dedup_key=f"tr:inv:{inv_e['event_key']}",
+                                entry_type="转账",
+                                entry_date=src["tx_date"],
+                                account_from=bank_acct,
+                                account_to=target,
+                                amount_cents=src["amount_cents"],
+                                classification_source="RULE",
+                                primary_event_id=src["id"],
+                                match_group_id=gid,
+                                note="银行卡转入理财/余额宝（非消费支出）",
+                            )
+                            stats["transfers"]["investment"] += 1
+                        mark(src["id"], "MERGED_TRANSFER", f"购买理财转入 {target}")
+                        mark(inv_e["id"], "ENRICHED_BANK_TX", f"已关联 {bank_acct} 理财扣款")
+                        used_ids.add(src["id"])
+                        used_ids.add(inv_e["id"])
 
             for e in events:
                 if e["id"] in used_ids or e["account_name"] not in DEBIT_ACCOUNTS:
@@ -1212,7 +1568,7 @@ class Reconciler:
                 entry_pair = None
                 if cat in ("银转证", "银证转账") and e["direction"] == "OUT":
                     entry_pair = (e["account_name"], "股票账户", "银行转证券")
-                elif cat == "银证" and e["direction"] == "IN":
+                elif (cat in ("银证", "证转银", "证券转银行") or "证转银" in desc) and e["direction"] == "IN":
                     entry_pair = ("股票账户", e["account_name"], "证券转银行")
                 elif cat == "理财" and e["direction"] == "OUT":
                     entry_pair = (e["account_name"], "基金", "银行卡购买理财")
@@ -1220,7 +1576,7 @@ class Reconciler:
                     entry_pair = ("基金", e["account_name"], "理财/基金赎回")
                 elif ("ATM取款" in cat or "atm取款" in desc.lower()) and e["direction"] == "OUT":
                     entry_pair = (e["account_name"], "现金", "ATM取现")
-                elif (cat in ("卡存", "ATM存款") or "atm存款" in desc.lower()) and e["direction"] == "IN":
+                elif (cat in ("卡存", "ATM存款", "现金存入", "现存") or "atm存款" in desc.lower() or "现金存入" in desc) and e["direction"] == "IN":
                     entry_pair = ("现金", e["account_name"], "现金存入银行卡")
 
                 if entry_pair:
@@ -1241,7 +1597,72 @@ class Reconciler:
                     mark(e["id"], "MERGED_TRANSFER", note)
                     used_ids.add(e["id"])
 
-            # E5. 储蓄卡间互转（1对1，同日优先，严格摘要语义）
+            # E5. 储蓄卡间互转（E5a: 同名持卡人 "马燥" 跨行精准匹配；E5b: 常规摘要语义匹配）
+            self_owner_name = "马燥"
+            self_outs = [
+                e for e in events
+                if e["id"] not in used_ids
+                and e["id"] not in enriched_bank_ids
+                and e["account_name"] in DEBIT_ACCOUNTS
+                and e["direction"] == "OUT"
+                and self_owner_name in ((e.get("counterparty") or "") + " " + (e.get("product_desc") or ""))
+                and not any(k in (e["product_desc"] or "") for k in ("按揭", "房贷", "贷款", "个贷", "信用卡"))
+            ]
+            self_ins = [
+                e for e in events
+                if e["id"] not in used_ids
+                and e["account_name"] in DEBIT_ACCOUNTS
+                and e["direction"] == "IN"
+                and self_owner_name in ((e.get("counterparty") or "") + " " + (e.get("product_desc") or ""))
+            ]
+            for o in self_outs:
+                if o["id"] in used_ids:
+                    continue
+                cands = [
+                    i for i in self_ins
+                    if i["id"] not in used_ids
+                    and i["account_name"] != o["account_name"]
+                    and i["amount_cents"] == o["amount_cents"]
+                    and abs(_d_diff(i["tx_date"], o["tx_date"])) <= 1
+                ]
+                if not cands:
+                    continue
+                def _self_dist(i_evt: dict) -> Tuple[int, int, int]:
+                    dd = abs(_d_diff(i_evt["tx_date"], o["tx_date"]))
+                    if dd == 0 and o.get("tx_time") and i_evt.get("tx_time"):
+                        try:
+                            t1 = int(o["tx_time"][:2]) * 3600 + int(o["tx_time"][3:5]) * 60 + int(o["tx_time"][6:8])
+                            t2 = int(i_evt["tx_time"][:2]) * 3600 + int(i_evt["tx_time"][3:5]) * 60 + int(i_evt["tx_time"][6:8])
+                            return (dd, 0, abs(t1 - t2))
+                        except Exception:
+                            return (dd, 1, 0)
+                    return (dd, 1, 0)
+                cands.sort(key=_self_dist)
+                dst = cands[0]
+                gid = self._create_group(
+                    "INTERNAL_TRANSFER",
+                    f"本人同名跨行互转 {o['account_name']} -> {dst['account_name']}",
+                    [(o["id"], "TRANSFER_OUT", o["amount_cents"]), (dst["id"], "TRANSFER_IN", dst["amount_cents"])],
+                )
+                if o["tx_date"] >= self.cutoff_date:
+                    self._insert_entry(
+                        dedup_key=f"tr:d2d:{o['event_key']}",
+                        entry_type="转账",
+                        entry_date=o["tx_date"],
+                        account_from=o["account_name"],
+                        account_to=dst["account_name"],
+                        amount_cents=o["amount_cents"],
+                        classification_source="RULE",
+                        primary_event_id=o["id"],
+                        match_group_id=gid,
+                        note="本人储蓄卡间转账",
+                    )
+                    stats["transfers"]["debit_to_debit_selfname"] += 1
+                mark(o["id"], "MERGED_TRANSFER", f"本人同名互转至 {dst['account_name']}")
+                mark(dst["id"], "MERGED_TRANSFER", f"本人同名互转来自 {o['account_name']}")
+                used_ids.add(o["id"])
+                used_ids.add(dst["id"])
+
             debit_out_x = [
                 e for e in events
                 if e["id"] not in used_ids
@@ -1296,7 +1717,7 @@ class Reconciler:
                     used_ids.add(o["id"])
                     used_ids.add(dst["id"])
 
-            # ---------------- Phase F — 退款链冲抵 ----------------
+            # ---------------- Phase F — 分期对冲与退款链冲抵 ----------------
             def _refund_date_match(bank_evt: dict, rf_date: str) -> bool:
                 if -1 <= _d_diff(bank_evt["tx_date"], rf_date) <= 5:
                     return True
@@ -1305,7 +1726,136 @@ class Reconciler:
                     return True
                 return False
 
-            # F1. 支付宝退款（含历史父单、遮蔽父单银行端确认与银行卡单次计入）
+            # F0. 信用卡分期转出、分期退货本金对冲与后续分摊本金富化
+            # F0a: 中信等同卡同日「转分期」/「分期退货」本金对冲
+            for e in events:
+                if e["id"] in used_ids or e["account_name"] not in CREDIT_ACCOUNTS:
+                    continue
+                if e["tx_date"] < self.cutoff_date:
+                    continue
+                txt_e = (e.get("counterparty") or "") + " " + (e.get("product_desc") or "")
+                if e["direction"] == "IN" and "转分期" in txt_e:
+                    cands = [
+                        o for o in events
+                        if o["id"] not in used_ids
+                        and o["account_name"] == e["account_name"]
+                        and o["direction"] == "OUT"
+                        and o["tx_date"] == e["tx_date"]
+                        and o["amount_cents"] == e["amount_cents"]
+                    ]
+                    cands.sort(key=lambda o: (0 if ("分期" in (o.get("product_desc") or "") or "分" in (o.get("product_desc") or "")) else 1, o["id"]))
+                    if cands:
+                        o = cands[0]
+                        self._create_group(
+                            "OFFSET_INSTALLMENT",
+                            "信用卡转分期本金对冲",
+                            [(o["id"], "INSTALLMENT_ORIG", o["amount_cents"]), (e["id"], "INSTALLMENT_CANCEL", e["amount_cents"])],
+                        )
+                        mark(o["id"], "OFFSET_INSTALLMENT", "已与同日转分期对冲")
+                        mark(e["id"], "OFFSET_INSTALLMENT", "信用卡转分期本金对冲")
+                        used_ids.add(o["id"])
+                        used_ids.add(e["id"])
+                        stats["installments"]["transfer_offset"] += 1
+                elif e["direction"] == "OUT" and "分期退货" in txt_e:
+                    cands = [
+                        i for i in events
+                        if i["id"] not in used_ids
+                        and i["account_name"] == e["account_name"]
+                        and i["direction"] == "IN"
+                        and i["tx_date"] == e["tx_date"]
+                        and i["amount_cents"] == e["amount_cents"]
+                    ]
+                    cands.sort(key=lambda i: (0 if ("分期" in (i.get("product_desc") or "") or "分" in (i.get("product_desc") or "")) else 1, i["id"]))
+                    if cands:
+                        i = cands[0]
+                        self._create_group(
+                            "OFFSET_INSTALLMENT",
+                            "信用卡分期退货本金对冲",
+                            [(e["id"], "INSTALLMENT_RETURN", e["amount_cents"]), (i["id"], "INSTALLMENT_CANCEL", i["amount_cents"])],
+                        )
+                        mark(e["id"], "OFFSET_INSTALLMENT", "分期退货本金对冲")
+                        mark(i["id"], "OFFSET_INSTALLMENT", "已与同日分期退货对冲")
+                        used_ids.add(e["id"])
+                        used_ids.add(i["id"])
+                        stats["installments"]["return_offset"] += 1
+
+            # F0b: 浦发等商户分期全额转出对冲（支付宝含 "信用卡分期" 成功单 + 信用卡同日同商户同额 OUT/IN 对）
+            for w in events:
+                if w["institution"] != "alipay" or (w.get("raw_status") or "") != "交易成功":
+                    continue
+                pm_w = w.get("payment_method") or ""
+                if "信用卡分期" not in pm_w:
+                    continue
+                cc_acct = extract_bank_account_from_pm(pm_w)
+                if not cc_acct or cc_acct not in CREDIT_ACCOUNTS:
+                    continue
+                same_day_outs = [
+                    o for o in events
+                    if o["id"] not in used_ids
+                    and o["account_name"] == cc_acct
+                    and o["direction"] == "OUT"
+                    and o["tx_date"] == w["tx_date"]
+                    and o["amount_cents"] == w["amount_cents"]
+                ]
+                same_day_ins = [
+                    i for i in events
+                    if i["id"] not in used_ids
+                    and i["account_name"] == cc_acct
+                    and i["direction"] == "IN"
+                    and i["tx_date"] == w["tx_date"]
+                    and i["amount_cents"] == w["amount_cents"]
+                ]
+                if not (same_day_outs and same_day_ins):
+                    continue
+                # 若同日有多对（如 1笔关闭退货 + 1笔转分期），全部配对对冲，后续每月分摊本金为真实支出
+                pair_cnt = min(len(same_day_outs), len(same_day_ins))
+                for k in range(pair_cnt):
+                    o_evt, i_evt = same_day_outs[k], same_day_ins[k]
+                    self._create_group(
+                        "OFFSET_INSTALLMENT",
+                        f"信用卡商户分期/退货本金对冲 ({cc_acct})",
+                        [(o_evt["id"], "INSTALLMENT_ORIG", o_evt["amount_cents"]), (i_evt["id"], "INSTALLMENT_CANCEL", i_evt["amount_cents"])],
+                    )
+                    mark(o_evt["id"], "OFFSET_INSTALLMENT", "商户分期本金转出/退货对冲")
+                    mark(i_evt["id"], "OFFSET_INSTALLMENT", "商户分期本金冲回/退货对冲")
+                    used_ids.add(o_evt["id"])
+                    used_ids.add(i_evt["id"])
+                    stats["installments"]["merchant_pair_offset"] += 1
+                if w["id"] not in used_ids or disp.get(w["id"], (None,))[0] == "NEEDS_REVIEW":
+                    mark(w["id"], "ENRICHED_BANK_TX", f"商户分期原单已对冲，按 {cc_acct} 每期账单分摊入账")
+                    used_ids.add(w["id"])
+                # 若同日同卡同额有对应的关闭/退款支付宝辅助记录已因 F0b 完成对冲，清除其假 NEEDS_REVIEW
+                for aux in events:
+                    if (
+                        aux["institution"] == "alipay"
+                        and aux["tx_date"] == w["tx_date"]
+                        and aux["amount_cents"] == w["amount_cents"]
+                        and disp.get(aux["id"], (None,))[0] == "NEEDS_REVIEW"
+                        and extract_bank_account_from_pm(aux.get("payment_method") or "") == cc_acct
+                    ):
+                        if (aux.get("raw_status") or "") == "交易关闭":
+                            mark(aux["id"], "IGNORED_CLOSED", "已全额退款关闭并完成信用卡本金对冲")
+                        elif (aux.get("raw_status") or "") == "退款成功":
+                            mark(aux["id"], "ENRICHED_BANK_TX", "已与信用卡同日退回记录完成本金对冲")
+                        used_ids.add(aux["id"])
+                # 富化后续「商户分期每月分摊本金」商品名，便于分类（如猫头鹰安全座椅 -> 居家物业/日常用品）
+                m_n = re.search(r"(\d+)\s*期", pm_w)
+                if m_n:
+                    n_per = int(m_n.group(1))
+                    expected_per = round(w["amount_cents"] / n_per)
+                    for inst_evt in events:
+                        if (
+                            inst_evt["account_name"] == cc_acct
+                            and inst_evt["direction"] == "OUT"
+                            and inst_evt["tx_date"] >= w["tx_date"]
+                            and "商户分期每月分摊本金" in (inst_evt.get("product_desc") or "")
+                            and abs(inst_evt["amount_cents"] - expected_per) <= 2
+                        ):
+                            inst_evt["_enriched_desc"] = " ".join(
+                                p for p in (inst_evt.get("_enriched_desc", ""), w.get("counterparty") or "", w.get("product_desc") or "") if p
+                            ).strip()
+
+            # F1. 支付宝退款（含历史父单、购物金 `*` 后缀、遮蔽父单银行端确认与银行卡单次计入）
             alipay_refunds = [
                 e for e in events
                 if e["institution"] == "alipay"
@@ -1314,8 +1864,9 @@ class Reconciler:
                 and e["tx_date"] >= self.cutoff_date
             ]
             for rf in alipay_refunds:
-                poid = rf.get("parent_order_id") or ""
-                if not poid or "*" in poid or poid not in alipay_by_oid:
+                raw_poid = (rf.get("parent_order_id") or "").strip()
+                base_poid = raw_poid.split("*")[0].strip() if raw_poid else ""
+                if not base_poid or "*" in base_poid or base_poid not in alipay_by_oid:
                     # 父单号遮蔽时：若银行端覆盖区间内已真实存在同额 IN 退回，标 ENRICHED_BANK_TX 防双计
                     bank_acct_m = extract_bank_account_from_pm(rf.get("payment_method") or "")
                     if bank_acct_m:
@@ -1338,7 +1889,7 @@ class Reconciler:
                     stats["alipay_refunds"]["masked_or_missing"] += 1
                     continue
 
-                parent = alipay_by_oid[poid]
+                parent = alipay_by_oid[base_poid]
                 bank_acct = extract_bank_account_from_pm(rf.get("payment_method") or parent.get("payment_method") or "")
                 if bank_acct:
                     cov = coverage.get(bank_acct)
@@ -1556,44 +2107,262 @@ class Reconciler:
                     used_ids.add(rf["id"])
                     stats["wechat_refunds"]["unmatched"] += 1
 
-            # F3. 银行卡/信用卡剩余直接退款
-            direct_refunds = [
-                e for e in events
-                if e["id"] not in used_ids
-                and e["account_name"] in BANK_ACCOUNTS
-                and e["direction"] == "IN"
-                and e["tx_date"] >= self.cutoff_date
-                and (
-                    "退款" in ((e["raw_category"] or "") + (e["product_desc"] or ""))
-                    or "退货" in ((e["raw_category"] or "") + (e["product_desc"] or ""))
-                    or "撤销" in ((e["raw_category"] or "") + (e["product_desc"] or ""))
-                )
-            ]
-            for rf in direct_refunds:
-                rf_m = _norm_merchant(rf.get("counterparty") or rf.get("product_desc") or "")
-                cands = [
-                    x for x in events
-                    if x["account_name"] == rf["account_name"]
-                    and x["direction"] == "OUT"
-                    and 0 <= _d_diff(rf["tx_date"], x["tx_date"]) <= 90
-                    and (x["amount_cents"] - refunded_cents[x["id"]]) >= rf["amount_cents"]
-                    and rf_m and rf_m == _norm_merchant(x.get("counterparty") or x.get("product_desc") or "")
+            # F3. 银行卡/信用卡返现取消、冲补账、商户直接退款与多笔退回合并冲抵
+            # F3a: 信用卡「返现取消」OUT 对冲同额立返金/返现 IN
+            for cb_out in events:
+                if cb_out["id"] in used_ids or cb_out["account_name"] not in CREDIT_ACCOUNTS or cb_out["direction"] != "OUT":
+                    continue
+                if cb_out["tx_date"] < self.cutoff_date:
+                    continue
+                if "返现取消" not in ((cb_out.get("counterparty") or "") + (cb_out.get("product_desc") or "")):
+                    continue
+                cb_cands = [
+                    i for i in events
+                    if i["id"] not in used_ids
+                    and i["account_name"] == cb_out["account_name"]
+                    and i["direction"] == "IN"
+                    and i["amount_cents"] == cb_out["amount_cents"]
+                    and -3 <= _d_diff(cb_out["tx_date"], i["tx_date"]) <= 7
+                    and any(k in ((i.get("counterparty") or "") + (i.get("product_desc") or "")) for k in ("立返金", "返现", "支付券"))
                 ]
-                if len(cands) == 1 and cands[0]["id"] in self.frozen_eids:
-                    mark(rf["id"], "NEEDS_REVIEW", f"原消费已导入锁定({cands[0]['tx_date']})，收到后续退款，请确认记当月退款收入或在线调原单")
-                    used_ids.add(rf["id"])
-                elif len(cands) == 1 and cands[0]["id"] not in used_ids and cands[0]["tx_date"] >= self.cutoff_date:
-                    orig = cands[0]
-                    refunded_cents[orig["id"]] += rf["amount_cents"]
-                    refund_notes[orig["id"]].append(f"含退款 {rf['tx_date']} {rf['amount_cents']/100:.2f}")
+                if cb_cands:
+                    cb_in = cb_cands[0]
                     self._create_group(
                         "REFUND_CHAIN",
-                        "银行卡直接退款冲抵原单",
-                        [(orig["id"], "ORIGINAL_EXPENSE", orig["amount_cents"]), (rf["id"], "REFUND_ITEM", rf["amount_cents"])],
+                        "信用卡返现取消对冲",
+                        [(cb_out["id"], "CASHBACK_CANCEL", cb_out["amount_cents"]), (cb_in["id"], "CASHBACK_IN", cb_in["amount_cents"])],
                     )
-                    mark(rf["id"], "OFFSET_BY_REFUND", f"已冲抵同卡原单 ({orig['tx_date']})")
+                    mark(cb_out["id"], "OFFSET_BY_REFUND", "返现取消对冲")
+                    mark(cb_in["id"], "OFFSET_BY_REFUND", "返现已被取消对冲")
+                    used_ids.add(cb_out["id"])
+                    used_ids.add(cb_in["id"])
+                    stats["direct_refunds"]["cashback_cancel"] += 1
+
+            # F3b: 储蓄卡直接退款 / 冲补账处理（优先同商户同额，其次同日/近90天同商户可退余额 >= rf_amt）
+            debit_refunds = [
+                e for e in events
+                if e["id"] not in used_ids
+                and e["account_name"] in DEBIT_ACCOUNTS
+                and e["direction"] == "IN"
+                and e["tx_date"] >= self.cutoff_date
+                and any(k in ((e["raw_category"] or "") + (e["product_desc"] or "")) for k in ("退款", "退货", "撤销", "冲补账"))
+            ]
+            for rf in debit_refunds:
+                rf_txt = (rf.get("counterparty") or "") + " " + (rf.get("product_desc") or "")
+                rf_m = _norm_merchant(rf.get("counterparty") or rf.get("product_desc") or "")
+                def _debit_rf_match(x: dict) -> bool:
+                    if x["account_name"] != rf["account_name"] or x["direction"] != "OUT":
+                        return False
+                    if not (0 <= _d_diff(rf["tx_date"], x["tx_date"]) <= 90):
+                        return False
+                    if (x["amount_cents"] - refunded_cents[x["id"]]) < rf["amount_cents"]:
+                        return False
+                    return True
+                pool = [x for x in events if _debit_rf_match(x) and x["id"] not in used_ids]
+                chosen_orig = None
+                # 1) 精确同额 + 同日/同商户关键词
+                same_amt = [x for x in pool if x["amount_cents"] - refunded_cents[x["id"]] == rf["amount_cents"]]
+                if same_amt:
+                    if "数字人民币退款" in rf_txt:
+                        dr_hits = [x for x in same_amt if "随用随充" in (x.get("product_desc") or "") or x["tx_date"] == rf["tx_date"]]
+                        if len(dr_hits) == 1:
+                            chosen_orig = dr_hits[0]
+                    if chosen_orig is None:
+                        rf_cp_clean = re.sub(r"^\d+\s+", "", (rf.get("counterparty") or "").strip()).lower()
+                        m_hits = [
+                            x for x in same_amt
+                            if (
+                                (rf_cp_clean and rf_cp_clean in (x.get("counterparty") or "").lower())
+                                or (rf_m and (rf_m in _norm_merchant((x.get("counterparty") or "") + (x.get("product_desc") or "")) or _norm_merchant(x.get("counterparty") or "") in rf_m))
+                            )
+                        ]
+                        if len(m_hits) == 1:
+                            chosen_orig = m_hits[0]
+                        elif not m_hits:
+                            d_hits = [x for x in same_amt if x["tx_date"] == rf["tx_date"]]
+                            if len(d_hits) == 1:
+                                chosen_orig = d_hits[0]
+                # 2) 部分退款：同日且共享机构/工会关键词（如 11-17 舜宇工会 1000 伙食费 - 900 电子商务退款）
+                if chosen_orig is None and "工会" in rf_txt and "电子商务退款" in rf_txt:
+                    gh_hits = [
+                        x for x in pool
+                        if "工会" in (x.get("product_desc") or "")
+                        and x["tx_date"] == rf["tx_date"]
+                    ]
+                    if len(gh_hits) == 1:
+                        chosen_orig = gh_hits[0]
+                if chosen_orig is not None:
+                    if chosen_orig["id"] in self.frozen_eids:
+                        mark(rf["id"], "NEEDS_REVIEW", f"原消费已导入锁定({chosen_orig['tx_date']})，收到后续退款")
+                    else:
+                        refunded_cents[chosen_orig["id"]] += rf["amount_cents"]
+                        refund_notes[chosen_orig["id"]].append(f"含退款 {rf['tx_date']} {rf['amount_cents']/100:.2f}")
+                        self._create_group(
+                            "REFUND_CHAIN",
+                            "储蓄卡直接退款/冲补账冲抵原单",
+                            [(chosen_orig["id"], "ORIGINAL_EXPENSE", chosen_orig["amount_cents"]), (rf["id"], "REFUND_ITEM", rf["amount_cents"])],
+                        )
+                        mark(rf["id"], "OFFSET_BY_REFUND", f"已冲抵同卡原单 ({chosen_orig['tx_date']})")
+                        stats["direct_refunds"]["debit_offset"] += 1
                     used_ids.add(rf["id"])
-                # 未匹配原单的银行卡直接退款：保留至 Phase G 按真实资金流入记入「其他收入 / 退款」
+
+            # F3c: 信用卡所有剩余非还款/非转分期/非纯返现红包的商户 IN 行 -> 均视作退款优先冲抵原消费
+            def _is_cc_promo_in(ev: dict) -> bool:
+                txt = ((ev.get("counterparty") or "") + " " + (ev.get("product_desc") or "")).lower()
+                if any(k in txt for k in ("返现到", "笔笔返", "立返金", "积分兑券", "返现金", "现金奖励", "支付券")):
+                    return True
+                return False
+
+            def _is_generic_cc_merchant(m_norm: str) -> bool:
+                return not m_norm or m_norm in ("消费", "支付宝", "财付通", "云闪付", "云闪付app", "网银在线")
+
+            def _cc_date_diff(rf_evt: dict, orig_evt: dict) -> int:
+                return _d_diff(rf_evt["tx_date"], orig_evt["tx_date"])
+
+            cc_refund_ins = [
+                e for e in events
+                if e["id"] not in used_ids
+                and e["account_name"] in CREDIT_ACCOUNTS
+                and e["direction"] == "IN"
+                and e["tx_date"] >= self.cutoff_date
+                and not _is_cc_promo_in(e)
+            ]
+            # 先处理多笔 IN 合并精确等于单笔 OUT（如招行信用卡 10-04 京东 1.00 + 68.68 == 10-03 OUT 69.68）
+            cc_in_by_key: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
+            for rf in cc_refund_ins:
+                mk = _norm_merchant(rf.get("counterparty") or rf.get("product_desc") or "")
+                if not _is_generic_cc_merchant(mk):
+                    cc_in_by_key[(rf["account_name"], mk)].append(rf)
+
+            for (cc_acct, mk), rfs in cc_in_by_key.items():
+                if len(rfs) < 2:
+                    continue
+                total_rf = sum(x["amount_cents"] for x in rfs)
+                min_dt = min(x["tx_date"] for x in rfs)
+                max_dt = max(x["tx_date"] for x in rfs)
+                # 避免误合单笔已经能独立 1对1 精确匹配的退回
+                if any(
+                    any(
+                        o["account_name"] == cc_acct and o["direction"] == "OUT" and o["id"] not in used_ids
+                        and (o["amount_cents"] - refunded_cents[o["id"]]) == x["amount_cents"]
+                        and mk == _norm_merchant(o.get("counterparty") or o.get("product_desc") or "")
+                        and 0 <= _d_diff(x["tx_date"], o["tx_date"]) <= 3
+                        for o in events
+                    )
+                    for x in rfs
+                ):
+                    continue
+                out_cands = [
+                    o for o in events
+                    if o["account_name"] == cc_acct
+                    and o["direction"] == "OUT"
+                    and o["id"] not in used_ids
+                    and (o["amount_cents"] - refunded_cents[o["id"]]) == total_rf
+                    and mk == _norm_merchant(o.get("counterparty") or o.get("product_desc") or "")
+                    and 0 <= _d_diff(min_dt, o["tx_date"]) <= 30
+                    and 0 <= _d_diff(max_dt, o["tx_date"]) <= 30
+                ]
+                if len(out_cands) == 1:
+                    orig = out_cands[0]
+                    if orig["id"] in self.frozen_eids:
+                        for x in rfs:
+                            mark(x["id"], "NEEDS_REVIEW", f"原消费已导入锁定({orig['tx_date']})，收到合并退款")
+                            used_ids.add(x["id"])
+                    else:
+                        refunded_cents[orig["id"]] += total_rf
+                        for x in rfs:
+                            refund_notes[orig["id"]].append(f"含退款 {x['tx_date']} {x['amount_cents']/100:.2f}")
+                            mark(x["id"], "OFFSET_BY_REFUND", f"已合并冲抵同卡原单 ({orig['tx_date']})")
+                            used_ids.add(x["id"])
+                        self._create_group(
+                            "REFUND_CHAIN",
+                            "信用卡同商户多笔退款合并冲抵原单",
+                            [(orig["id"], "ORIGINAL_EXPENSE", orig["amount_cents"])] + [(x["id"], "REFUND_ITEM", x["amount_cents"]) for x in rfs],
+                        )
+                        stats["direct_refunds"]["cc_multi_offset"] += len(rfs)
+
+            # 再逐笔处理剩余信用卡商户 IN
+            for rf in cc_refund_ins:
+                if rf["id"] in used_ids:
+                    continue
+                cc_acct = rf["account_name"]
+                rf_m = _norm_merchant(rf.get("counterparty") or rf.get("product_desc") or "")
+                rf_amt = rf["amount_cents"]
+                generic = _is_generic_cc_merchant(rf_m)
+
+                base_pool = [
+                    x for x in events
+                    if x["account_name"] == cc_acct
+                    and x["direction"] == "OUT"
+                    and x["id"] not in used_ids
+                    and 0 <= _cc_date_diff(rf, x) <= 90
+                    and (x["amount_cents"] - refunded_cents[x["id"]]) >= rf_amt
+                ]
+                chosen_orig = None
+                # 1) 非泛化商户 + 精确同额（最近优先）
+                if not generic:
+                    c1 = [
+                        x for x in base_pool
+                        if (x["amount_cents"] - refunded_cents[x["id"]]) == rf_amt
+                        and (
+                            rf_m == _norm_merchant(x.get("counterparty") or x.get("product_desc") or "")
+                            or rf_m in _norm_merchant((x.get("counterparty") or "") + (x.get("product_desc") or ""))
+                        )
+                    ]
+                    if c1:
+                        c1.sort(key=lambda x: (_cc_date_diff(rf, x), x["id"]))
+                        chosen_orig = c1[0]
+                # 2) 泛化商户（如 "支付宝-支付宝-消费"）+ 精确同额 + 0..35天内唯一或最近同日
+                if chosen_orig is None and generic:
+                    c2 = [
+                        x for x in base_pool
+                        if (x["amount_cents"] - refunded_cents[x["id"]]) == rf_amt
+                        and 0 <= _cc_date_diff(rf, x) <= 45
+                    ]
+                    if len(c2) == 1:
+                        chosen_orig = c2[0]
+                    elif len(c2) > 1:
+                        c2_same = sorted([x for x in c2 if x["tx_date"] == rf["tx_date"]], key=lambda x: x["id"])
+                        if len(c2_same) == 1:
+                            chosen_orig = c2_same[0]
+                        elif len(c2_same) > 1:
+                            # 同卡同日泛化商户多笔同额（如 3 笔 80 元预约挂号退 1 笔）：按顺序冲抵第一笔未冲抵原单
+                            chosen_orig = c2_same[0]
+                # 3) 非泛化商户 + 部分退款（仅当同商户可退候选唯一时）
+                if chosen_orig is None and not generic:
+                    c3 = [
+                        x for x in base_pool
+                        if (
+                            rf_m == _norm_merchant(x.get("counterparty") or x.get("product_desc") or "")
+                            or rf_m in _norm_merchant((x.get("counterparty") or "") + (x.get("product_desc") or ""))
+                        )
+                    ]
+                    if len(c3) == 1:
+                        chosen_orig = c3[0]
+
+                if chosen_orig is not None:
+                    if chosen_orig["id"] in self.frozen_eids:
+                        mark(rf["id"], "NEEDS_REVIEW", f"原消费已导入锁定({chosen_orig['tx_date']})，收到后续退款")
+                        used_ids.add(rf["id"])
+                    elif chosen_orig["tx_date"] < self.cutoff_date:
+                        # 原单早于起账日（如 4 月消费 5 月退款）：强制记入 其他收入/退款
+                        forced_income_category[rf["id"]] = ("其他收入", "退款", f"跨期退款（原单 {chosen_orig['tx_date']}）")
+                        stats["direct_refunds"]["cc_pre_cutoff_income"] += 1
+                    else:
+                        refunded_cents[chosen_orig["id"]] += rf_amt
+                        refund_notes[chosen_orig["id"]].append(f"含退款 {rf['tx_date']} {rf_amt/100:.2f}")
+                        self._create_group(
+                            "REFUND_CHAIN",
+                            "信用卡商户退回冲抵原单",
+                            [(chosen_orig["id"], "ORIGINAL_EXPENSE", chosen_orig["amount_cents"]), (rf["id"], "REFUND_ITEM", rf_amt)],
+                        )
+                        mark(rf["id"], "OFFSET_BY_REFUND", f"已冲抵同卡原单 ({chosen_orig['tx_date']})")
+                        used_ids.add(rf["id"])
+                        stats["direct_refunds"]["cc_offset"] += 1
+                else:
+                    # 信用卡无法匹配本期原单的商户入账：绝不落入「意外来钱」或「抢红包」，统一标记为「其他收入/退款」
+                    forced_income_category[rf["id"]] = ("其他收入", "退款", "信用卡商户退款（未匹配当期原单）")
+                    stats["direct_refunds"]["cc_unmatched_as_refund"] += 1
 
             # ---------------- Phase C.5 — 人工强制入账决策（CLASSIFY_EVENT with force_post=true） ----------------
             for eid, (l1, l2, dec_note, force_post) in classify_overrides.items():
@@ -1654,6 +2423,11 @@ class Reconciler:
                     src = "USER_CONFIRMED"
                     if dec_note:
                         note_parts.append(dec_note)
+                elif is_income and eid in forced_income_category:
+                    l1, l2, f_note = forced_income_category[eid]
+                    src = "RULE"
+                    if f_note:
+                        note_parts.append(f_note)
                 elif e.get("_family_user") and not is_income:
                     member = e["_family_user"]
                     cand_l2 = f"{member}支出"
@@ -1742,6 +2516,8 @@ class Reconciler:
             "wechat_refunds": dict(stats["wechat_refunds"]),
             "spdb_combo": dict(stats["spdb_combo"]),
             "merged_checkout": dict(stats["merged_checkout"]),
+            "installments": dict(stats["installments"]),
+            "direct_refunds": dict(stats["direct_refunds"]),
             "transfers": dict(stats["transfers"]),
             "coverage": {
                 acct: {"min_start": c.min_start, "max_end": c.max_end, "gaps": c.gaps}
@@ -1798,3 +2574,133 @@ class Reconciler:
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump({"generated_at": _now_iso(), "count": len(items), "items": items}, f, ensure_ascii=False, indent=2)
         return len(items)
+
+    def export_audit_pack(self, out_path: str, month: Optional[str] = None) -> dict:
+        """导出脱敏的 LLM 语义复核数据包（剥离 12 位以上卡号/流水号）。"""
+        def _mask_nums(s: Optional[str]) -> str:
+            if not s:
+                return ""
+            return re.sub(r"\d{12,}", lambda m: f"***{m.group(0)[-4:]}", str(s))
+
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        month_cond = " AND SUBSTR(entry_date, 1, 7) = ?" if month else ""
+        params: tuple = (month,) if month else ()
+
+        # 1. ±15天内同额或近额（<=5元或<=1%）未对冲 收入+支出 候选对
+        cand_pairs = []
+        inc_rows = self.conn.execute(
+            f"""
+            SELECT id, primary_event_id, entry_date, account_from, category_l1, category_l2,
+                   amount_cents, merchant, note
+            FROM ledger_entries
+            WHERE entry_type = '收入' {month_cond}
+            ORDER BY entry_date, amount_cents DESC
+            """,
+            params,
+        ).fetchall()
+        exp_rows = self.conn.execute(
+            """
+            SELECT id, primary_event_id, entry_date, account_from, category_l1, category_l2,
+                   amount_cents, merchant, note
+            FROM ledger_entries
+            WHERE entry_type = '支出'
+            ORDER BY entry_date, amount_cents DESC
+            """
+        ).fetchall()
+        for inc in inc_rows:
+            if inc["category_l2"] in ("工资收入", "公积金转出", "利息收入"):
+                continue
+            hits = []
+            for exp in exp_rows:
+                dd = abs(_d_diff(inc["entry_date"], exp["entry_date"]))
+                if dd > 15:
+                    continue
+                diff_c = abs(inc["amount_cents"] - exp["amount_cents"])
+                if diff_c == 0 or (inc["amount_cents"] >= 50000 and (diff_c <= 500 or diff_c <= inc["amount_cents"] * 0.01)):
+                    hits.append({
+                        "exp_event_id": exp["primary_event_id"],
+                        "date": exp["entry_date"],
+                        "account": exp["account_from"],
+                        "amount_yuan": round(exp["amount_cents"] / 100.0, 2),
+                        "category": f"{exp['category_l1']}/{exp['category_l2']}",
+                        "merchant": _mask_nums(exp["merchant"]),
+                        "note": _mask_nums(exp["note"])[:80],
+                    })
+            if hits:
+                cand_pairs.append({
+                    "inc_event_id": inc["primary_event_id"],
+                    "date": inc["entry_date"],
+                    "account": inc["account_from"],
+                    "amount_yuan": round(inc["amount_cents"] / 100.0, 2),
+                    "category": f"{inc['category_l1']}/{inc['category_l2']}",
+                    "merchant": _mask_nums(inc["merchant"]),
+                    "note": _mask_nums(inc["note"])[:80],
+                    "matched_expenses": hits[:5],
+                })
+
+        # 2. 非常规收入（排除工资、公积金、利息及 <20 元小红包）
+        non_routine = []
+        for inc in inc_rows:
+            if inc["category_l2"] in ("工资收入", "公积金转出", "利息收入"):
+                continue
+            if inc["category_l2"] == "抢红包" and inc["amount_cents"] < 2000:
+                continue
+            non_routine.append({
+                "event_id": inc["primary_event_id"],
+                "date": inc["entry_date"],
+                "account": inc["account_from"],
+                "amount_yuan": round(inc["amount_cents"] / 100.0, 2),
+                "category": f"{inc['category_l1']}/{inc['category_l2']}",
+                "merchant": _mask_nums(inc["merchant"]),
+                "note": _mask_nums(inc["note"])[:80],
+            })
+
+        # 3. 兜底分类聚合 + >=300元明细
+        fb_rows = self.conn.execute(
+            f"""
+            SELECT primary_event_id, entry_date, entry_type, account_from, amount_cents, merchant, note
+            FROM ledger_entries
+            WHERE classification_source = 'FALLBACK' {month_cond}
+            ORDER BY amount_cents DESC, entry_date
+            """,
+            params,
+        ).fetchall()
+        fb_cnt = Counter()
+        fb_sum = Counter()
+        fb_large = []
+        for r in fb_rows:
+            key = f"{r['entry_type']}|{_mask_nums(r['merchant'] or (r['note'] or '')[:24]).strip()}"
+            fb_cnt[key] += 1
+            fb_sum[key] += r["amount_cents"]
+            if r["amount_cents"] >= 30000:
+                fb_large.append({
+                    "event_id": r["primary_event_id"],
+                    "date": r["entry_date"],
+                    "entry_type": r["entry_type"],
+                    "account": r["account_from"],
+                    "amount_yuan": round(r["amount_cents"] / 100.0, 2),
+                    "merchant": _mask_nums(r["merchant"]),
+                    "note": _mask_nums(r["note"])[:80],
+                })
+        fb_clusters = [
+            {"key": k, "count": fb_cnt[k], "total_yuan": round(fb_sum[k] / 100.0, 2)}
+            for k in sorted(fb_cnt, key=lambda x: (-fb_sum[x], -fb_cnt[x]))[:40]
+        ]
+
+        pack = {
+            "generated_at": _now_iso(),
+            "month": month or "ALL",
+            "summary": {
+                "candidate_pairs": len(cand_pairs),
+                "non_routine_incomes": len(non_routine),
+                "fallback_total": len(fb_rows),
+                "fallback_large_ge_300": len(fb_large),
+            },
+            "candidate_pairs": cand_pairs,
+            "non_routine_incomes": non_routine,
+            "fallback_clusters": fb_clusters,
+            "fallback_large": fb_large,
+        }
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(pack, f, ensure_ascii=False, indent=2)
+        return pack["summary"]

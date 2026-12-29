@@ -51,12 +51,31 @@ class ABCParser(BaseParser):
 
         return account_number, period
 
+    HEADER_FOOTER_KEYWORDS = (
+        "该交易明细因不可预测",
+        "中国农业银行账户活期交易明细清单",
+        "户名：",
+        "起止日期：",
+        "交易日期",
+        "电子流水号：",
+        "汇钞标识：",
+    )
+
+    def _is_header_footer_line(self, line: str) -> bool:
+        if any(kw in line for kw in self.HEADER_FOOTER_KEYWORDS):
+            return True
+        if re.match(r"^第\s*\d+\s*页\s*[，,]\s*共\s*\d+\s*页", line):
+            return True
+        return False
+
     def _merge_transaction_lines(self, lines: List[str]) -> List[str]:
         merged = []
         current_line = ""
         for line in lines:
             line = line.strip()
             if not line:
+                continue
+            if self._is_header_footer_line(line):
                 continue
             if re.match(r"^\d{8}\s", line):
                 if current_line:

@@ -26,11 +26,13 @@ python .agents/skills/sui-bill-converter/scripts/cli.py monthly-run --month 2026
 2. **无损入库**：`cli.py ingest --input input --db data/sui_ledger.db --prompt-password`（工行等加密 PDF 密码仅在内存使用，不落盘）
 3. **查看覆盖状态**：`cli.py status --db data/sui_ledger.db`
 4. **全局对账**：`cli.py reconcile --db data/sui_ledger.db --pending-out output/pending.json`
-5. **写入人工决策**：`cli.py decide --file decisions.json --db data/sui_ledger.db`（支持 `CLASSIFY_EVENT`、`IGNORE_EVENT`、`LINK_WALLET_TO_BANK`、`SPLIT_SETTLEMENT`、`LEARN_MERCHANT_RULE`）
+4.5 **LLM 语义复核（必经）**：`cli.py audit-pack --db data/sui_ledger.db --out output/llm_audit_pack.json`，由 AI 逐项检查候选同额/近额对冲对、非常规收入（含备注语义）及大额兜底分类，疑似走账/报销/家庭转账/退款漏配先向用户确认或按既有口径生成 `decisions.json`。
+5. **写入人工决策**：`cli.py decide --file decisions.json --db data/sui_ledger.db`（支持 `CLASSIFY_EVENT`、`IGNORE_EVENT`、`LINK_WALLET_TO_BANK`、`SPLIT_SETTLEMENT`、`TRANSFER_EVENT`、`OFFSET_GROUP`、`LEARN_MERCHANT_RULE`）
 6. **生成月度预览批次**：`cli.py preview --month 2026-05 --db data/sui_ledger.db`
 7. **正式导入前后锁定**：
    - 上传前：`cli.py mark-submitting --batch-id <id> --db data/sui_ledger.db`（校验 Excel SHA-256）
    - 核实后：`cli.py verify-batch --batch-id <id> --db data/sui_ledger.db`（若有缺失行传 `--missing-ids`）
+   - 若本地需重算已导月份：先快照备份再执行 `cli.py unfreeze --months YYYY-MM,... --db data/sui_ledger.db`
 
 ### 本地加密快照备份与恢复
 

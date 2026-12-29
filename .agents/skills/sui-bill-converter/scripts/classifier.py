@@ -135,11 +135,16 @@ class Classifier:
                 return "职业收入", "公积金转出"
             if any(k in text for k in ("利息", "结息")):
                 return "职业收入", "利息收入"
+            if "股权" in text:
+                return "职业收入", "投资收入"
             if "余额宝" in text and any(k in text for k in ("收益", "收入")):
                 return "职业收入", "余额宝收入"
-            if "理赔" in text or "报销" in text:
+            if any(k in text for k in ("理赔", "报销", "差旅费", "平安健康")):
                 return "其他收入", "报销"
-            if any(k in text for k in ("返现", "笔笔返", "立减", "分润金", "抵扣", "现金奖励", "支付券")):
+            if (
+                any(k in text for k in ("返现", "立返金", "笔笔返", "立减", "分润金", "现金奖励", "支付券"))
+                and not any(k in text for k in ("退回", "退款", "取消"))
+            ):
                 return "其他收入", "抢红包"
             if "张颖" in text or "小张" in text:
                 return "张颖转入", "其他"
@@ -147,6 +152,8 @@ class Classifier:
                 return "其他收入", "礼金收入"
             if "红包" in text:
                 return "其他收入", "抢红包"
+            if any(k in text for k in ("闲鱼", "极氪积分", "卖二手")):
+                return "其他收入", "卖二手回血"
             if "转账" in text:
                 return "其他收入", "意外来钱"
             if "退款" in text or "退还" in text:
@@ -175,18 +182,40 @@ class Classifier:
             return "人情往来", "送礼请客"
         return None
 
-    def _apply_merchant_rules(self, text: str, institution: str, is_income: bool) -> Optional[Tuple[str, str]]:
+    def _apply_merchant_rules(self, text: str, institution: str, is_income: bool, counterparty: str = "") -> Optional[Tuple[str, str]]:
         if is_income:
             return None
-        # 餐饮
+        cp_clean = (counterparty or "").strip()
+        # 家庭与亲属支出（优先于宽泛词）
+        if "施华芬" in text or cp_clean == "妈 (施华芬)":
+            return "人情往来", "孝敬家长"
+        if cp_clean == "张颖" or "亲情卡" in text or "亲属卡" in text:
+            return "其他杂项", "张颖支出"
+        # AI / 软件订阅（优先于餐饮关键词，防止 "codex pro套餐" 误命中 "餐"）
         if any(k in text for k in (
+            "ai订阅", "codex", "gemini", "claude", "chatgpt", "deepseek", "深度求索", "智谱",
+        )):
+            return "休闲娱乐", "会员"
+        # 餐饮
+        has_meal_word = any(k in text for k in (
             "拉扎斯", "饿了么", "美团", "三快", "肯德基", "麦当劳", "kfc",
             "瑞幸", "manner", "coffee", "咖啡", "盒马", "叮咚", "买菜",
-            "外卖", "食堂", "餐", "食品",
-        )):
+            "外卖", "食堂", "餐饮", "餐厅", "餐馆", "快餐", "早餐", "午餐", "晚餐", "夜宵", "食品",
+        ))
+        has_food_combo = "套餐" in text and not any(k in text for k in ("ai", "软件", "云", "流量", "话费", "宽带", "会员", "pro", "plus"))
+        if has_meal_word or has_food_combo:
             return "食品酒水", "早午晚餐"
+        if any(k in text for k in ("榴莲", "水果", "果园")):
+            return "食品酒水", "水果零食"
+        if any(k in text for k in ("茶业", "茶叶", "烟酒")):
+            return "食品酒水", "烟酒茶"
+        # 居家与公用事业
+        if any(k in text for k in ("网上国网", "供电公司", "电力", "水务", "自来水", "天然气", "公用事业缴费")):
+            return "居家物业", "水电煤气"
+        if any(k in text for k in ("洗衣机维修", "家电维修", "美的售后")):
+            return "居家物业", "维修保养"
         # 交通
-        if "停车" in text:
+        if "停车" in text or "车位" in text:
             return "行车交通", "停车费"
         if any(k in text for k in ("加油", "石化", "石油")):
             return "行车交通", "油费"
@@ -194,23 +223,28 @@ class Classifier:
             return "行车交通", "高速费"
         if "洗车" in text:
             return "行车交通", "洗车费"
-        if any(k in text for k in ("汽车", "车用")):
+        if any(k in text for k in ("轮胎", "养车", "汽修", "汽车销售服务", "汽车", "车用")):
             return "行车交通", "私家车费用"
         if any(k in text for k in ("12306", "中铁", "铁路", "地铁", "公交")):
             return "行车交通", "公共交通"
         if any(k in text for k in ("滴滴", "高德", "打车", "出行")):
             return "行车交通", "打车租车"
+        # 医疗（含社区卫生服务中心、妇儿医院与常见药品）
+        if any(k in text for k in ("药房", "药店", "大药房")) or re.search(r"片\s+\d+", text) or "片 " in text:
+            return "医疗保健", "药品费"
+        if any(k in text for k in ("医院", "诊所", "妇幼", "妇女儿童医院", "卫生院", "卫生服务中心", "就医", "门诊")):
+            return "医疗保健", "治疗费"
         # 购物与居家
         if any(k in text for k in ("超市", "山姆", "沃尔玛", "大润发", "联华")):
             return "居家物业", "超市"
         if any(k in text for k in ("淘宝", "天猫", "京东", "拼多多", "小红书", "母婴", "babycare", "童心")):
             return "居家物业", "日常用品"
-        # 医疗
-        if any(k in text for k in ("药房", "药店", "大药房")):
-            return "医疗保健", "药品费"
-        if any(k in text for k in ("医院", "诊所", "妇幼", "卫生院")):
-            return "医疗保健", "治疗费"
-        # 娱乐与学习
+        # 服饰珠宝
+        if any(k in text for k in ("老凤祥", "银楼", "黄金", "珠宝")):
+            return "衣服饰品", "化妆饰品"
+        # 娱乐、旅游与学习
+        if any(k in text for k in ("去哪儿", "携程", "酒店", "宾馆", "民宿")):
+            return "休闲娱乐", "旅游度假"
         if any(k in text for k in ("云服务器", "云主机", "阿里云", "腾讯云")):
             return "学习进修", "云主机"
         if any(k in text for k in ("会员", "vip", "订阅")):
@@ -248,13 +282,15 @@ class Classifier:
         if learned:
             return learned[0], learned[1], "LEARNED_RULE"
 
-        merch = self._apply_merchant_rules(text, institution, is_income)
+        merch = self._apply_merchant_rules(text, institution, is_income, counterparty=cp)
         if merch:
             return merch[0], merch[1], "RULE"
 
         mapping = self.income_map if is_income else self.expense_map
         for l1, subcats in mapping.items():
             for l2 in subcats:
+                if l2 in ("其他", "其他支出", "其他导入"):
+                    continue
                 if l1 != l2 and l2.lower() in text:
                     return l1, l2, "SUBCAT_MATCH"
 

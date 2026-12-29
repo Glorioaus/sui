@@ -134,6 +134,10 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         print(f"  转账配对: {report['transfers']}")
         if report.get("merged_checkout"):
             print(f"  合并付款/双射配对: {report['merged_checkout']}")
+        if report.get("installments"):
+            print(f"  分期本金对冲: {report['installments']}")
+        if report.get("direct_refunds"):
+            print(f"  银行卡直接退款/返现取消: {report['direct_refunds']}")
         print(f"  支付宝退款去向: {report['alipay_refunds']}")
         print(f"  微信退款去向: {report['wechat_refunds']}")
         print(f"  浦发组合支付去向: {report['spdb_combo']}")
@@ -202,6 +206,22 @@ def cmd_decide(args: argparse.Namespace) -> int:
                     for k in ("wallet_event_id", "bank_event_id"):
                         if not store.conn.execute("SELECT id FROM business_events WHERE id=?", (int(d[k]),)).fetchone():
                             raise ValueError(f"{k} 事件不存在: {d[k]}")
+                elif dtype == "TRANSFER_EVENT":
+                    if not store.conn.execute("SELECT id FROM business_events WHERE id=?", (int(d["event_id"]),)).fetchone():
+                        raise ValueError(f"事件不存在: {d['event_id']}")
+                    if not clf.is_valid_account(d["counter_account"]):
+                        raise ValueError(f"非法账户: {d['counter_account']}")
+                elif dtype == "OFFSET_GROUP":
+                    in_ids = [int(x) for x in d.get("in_event_ids", [])]
+                    out_ids = [int(x) for x in d.get("out_event_ids", [])]
+                    if not in_ids or not out_ids:
+                        raise ValueError(f"OFFSET_GROUP 缺少 in_event_ids 或 out_event_ids: {d['decision_key']}")
+                    for eid in in_ids + out_ids:
+                        if not store.conn.execute("SELECT id FROM business_events WHERE id=?", (eid,)).fetchone():
+                            raise ValueError(f"OFFSET_GROUP 事件不存在: {eid}")
+                    bridge = d.get("bridge_account", "应收款项")
+                    if not clf.is_valid_account(bridge):
+                        raise ValueError(f"OFFSET_GROUP 非法中转账户: {bridge}")
                 store.conn.execute(
                     """
                     INSERT INTO review_decisions (decision_key, decision_type, payload_json, note, created_at)
@@ -351,6 +371,9 @@ def cmd_monthly_run(args: argparse.Namespace) -> int:
         )
         print(f"      报告: {prev['report_path']}")
         print(f"      待审: {prev['pending_path']}")
+        audit_path = os.path.join(out_dir, "llm_audit_pack.json")
+        ap_sum = Reconciler(store, cutoff_date=args.cutoff).export_audit_pack(audit_path, month=args.month)
+        print(f"      审计包: {audit_path} ({ap_sum})")
 
     if args.backup or args.upload_gdrive:
         bk = create_encrypted_backup(
@@ -381,6 +404,54 @@ def cmd_verify_batch(args: argparse.Namespace) -> int:
             f"批次 {res['batch_id']} 已核实完成: 冻结 {res['verified']} 条, "
             f"释放缺失重导 {res['released_missing']} 条"
         )
+    return 0
+
+
+def cmd_unfreeze(args: argparse.Namespace) -> int:
+    if not os.path.exists(args.db):
+        print(f"数据库不存在: {args.db}")
+        return 1
+    with LedgerStore(args.db) as store:
+        with store.conn:
+            if args.all:
+                rows = store.conn.execute(
+                    "SELECT id, target_month FROM import_batches WHERE status IN ('VERIFIED','PENDING_VERIFY','PENDING_IMPORT')"
+                ).fetchall()
+            else:
+                months = [m.strip() for m in (args.months or "").split(",") if m.strip()]
+                if not months:
+                    print("请指定 --months YYYY-MM,... 或 --all")
+                    return 1
+                ph = ",".join("?" for _ in months)
+                rows = store.conn.execute(
+                    f"SELECT id, target_month FROM import_batches WHERE target_month IN ({ph}) AND status IN ('VERIFIED','PENDING_VERIFY','PENDING_IMPORT')",
+                    tuple(months),
+                ).fetchall()
+            batch_ids = [r["id"] for r in rows]
+            if not batch_ids:
+                print("没有需要解冻的批次。")
+                return 0
+            ph_b = ",".join("?" for _ in batch_ids)
+            del_cnt = store.conn.execute(
+                f"DELETE FROM ledger_entries WHERE batch_id IN ({ph_b})",
+                tuple(batch_ids),
+            ).rowcount
+            store.conn.execute(
+                f"UPDATE import_batches SET status='SUPERSEDED' WHERE id IN ({ph_b})",
+                tuple(batch_ids),
+            )
+            print(f"已解冻 {len(batch_ids)} 个批次 ({sorted({r['target_month'] for r in rows})})，释放分录 {del_cnt} 条。")
+    return 0
+
+
+def cmd_audit_pack(args: argparse.Namespace) -> int:
+    if not os.path.exists(args.db):
+        print(f"数据库不存在: {args.db}")
+        return 1
+    with LedgerStore(args.db) as store:
+        summary = Reconciler(store, cutoff_date=args.cutoff).export_audit_pack(args.out, month=args.month)
+        print(f"=== 已导出脱敏 LLM 语义复核包: {args.out} ===")
+        print(f"  {summary}")
     return 0
 
 
@@ -453,6 +524,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_vb.add_argument("--missing-ids", default="", help="可选：逗号分隔的未成功导入 ledger_entry ID")
     p_vb.add_argument("--db", default="data/sui_ledger.db", help="SQLite 数据库路径")
     p_vb.set_defaults(func=cmd_verify_batch)
+
+    p_uf = sub.add_parser("unfreeze", help="解冻指定月份或全部已导入批次以便本地重算")
+    p_uf.add_argument("--months", default="", help="逗号分隔的目标月份 YYYY-MM,YYYY-MM")
+    p_uf.add_argument("--all", action="store_true", help="解冻全部已导入/待核实/预览批次")
+    p_uf.add_argument("--db", default="data/sui_ledger.db", help="SQLite 数据库路径")
+    p_uf.set_defaults(func=cmd_unfreeze)
+
+    p_ap = sub.add_parser("audit-pack", help="导出脱敏的 LLM 语义复核数据包（候选对冲/非常规收入/大额兜底）")
+    p_ap.add_argument("--out", default=os.path.join("output", "llm_audit_pack.json"), help="输出 JSON 路径")
+    p_ap.add_argument("--month", default=None, help="可选：限定月份 YYYY-MM")
+    p_ap.add_argument("--cutoff", default="2026-05-01", help="记账起账日")
+    p_ap.add_argument("--db", default="data/sui_ledger.db", help="SQLite 数据库路径")
+    p_ap.set_defaults(func=cmd_audit_pack)
 
     p_bk = sub.add_parser("backup", help="生成 SQLite 一致性加密快照（可选上传 Google Drive）")
     p_bk.add_argument("--db", default="data/sui_ledger.db", help="SQLite 数据库路径")

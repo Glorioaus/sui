@@ -55,6 +55,29 @@ class CMBDebitParser(BaseParser):
                     period = StatementPeriod(period_start=m_p.group(1), period_end=m_p.group(2))
         return self.extract_last4(account_number), period
 
+    NOISE_SUBSTRINGS = (
+        "Transaction Amount",
+        "应付利息-应付个人活期存款利",
+        "应付利息-应付个人活期",
+        "提交系统验真",
+        "和“明细项”信息",
+    )
+
+    def _is_noise_line(self, line: str) -> bool:
+        if any(s in line for s in self.NOISE_SUBSTRINGS):
+            return True
+        if re.match(r"^\d+\s*/\s*\d+$", line.strip()):
+            return True
+        return False
+
+    def _strip_noise_tail(self, text: str) -> str:
+        s = (text or "").strip()
+        for tok in self.NOISE_SUBSTRINGS:
+            if tok in s:
+                s = s.split(tok, 1)[0].strip()
+        s = re.sub(r"\s*\d+\s*/\s*\d+\s*$", "", s).strip()
+        return s
+
     def parse_raw(self, file_path: str, password: Optional[str] = None) -> RawStatement:
         """
         V2 无损解析：完整保留全部交易流水（含朝朝宝转入/转出）并校验逐笔余额连续性。
@@ -64,6 +87,8 @@ class CMBDebitParser(BaseParser):
 
         entries: List[dict] = []
         for line in lines:
+            if self._is_noise_line(line):
+                continue
             m = self.TX_RE.match(line)
             if m:
                 tx_date = m.group(1)
@@ -71,10 +96,10 @@ class CMBDebitParser(BaseParser):
                 bal_cents, bal_sign = self.parse_cents(m.group(4))
                 if bal_sign < 0:
                     bal_cents = -bal_cents
-                rest = m.group(5).strip()
+                rest = self._strip_noise_tail(m.group(5).strip())
                 parts = rest.split(None, 1)
                 summary = parts[0] if parts else ""
-                counterparty = parts[1].strip() if len(parts) > 1 else ""
+                counterparty = self._strip_noise_tail(parts[1].strip()) if len(parts) > 1 else ""
                 entries.append({
                     "tx_date": tx_date,
                     "amount_cents": amount_cents,
@@ -85,14 +110,17 @@ class CMBDebitParser(BaseParser):
                 })
                 continue
 
-            # 短续行追加到上一笔对手信息
+            # 短续行追加到上一笔对手信息（排除页眉/页脚/页码噪声）
             if (
                 entries
                 and len(line) <= 40
                 and not any(line.startswith(p) for p in self.SKIP_PREFIXES)
                 and not re.match(r"^\d{4}-\d{2}-\d{2}\s*--", line)
+                and not self._is_noise_line(line)
             ):
-                entries[-1]["counterparty"] = f"{entries[-1]['counterparty']} {line}".strip()
+                entries[-1]["counterparty"] = self._strip_noise_tail(
+                    f"{entries[-1]['counterparty']} {line}".strip()
+                )
 
         records: List[RawRecord] = []
         for idx, item in enumerate(entries, 1):

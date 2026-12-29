@@ -63,8 +63,11 @@ python .agents/skills/sui-bill-converter/scripts/cli.py ingest --input input --d
 python .agents/skills/sui-bill-converter/scripts/cli.py status --db data/sui_ledger.db
 python .agents/skills/sui-bill-converter/scripts/cli.py seed-online --db data/sui_ledger.db
 python .agents/skills/sui-bill-converter/scripts/cli.py reconcile --db data/sui_ledger.db --pending-out output/pending.json
+python .agents/skills/sui-bill-converter/scripts/cli.py audit-pack --db data/sui_ledger.db --out output/llm_audit_pack.json
+# Step 3.5（必经）：由 AI（LLM）读取 llm_audit_pack.json 复核备注语义（走账/代垫报销/退款/非常规收入），确认后写入 decide
 python .agents/skills/sui-bill-converter/scripts/cli.py decide --file decisions.json --db data/sui_ledger.db
 python .agents/skills/sui-bill-converter/scripts/cli.py preview --month 2026-05 --db data/sui_ledger.db
+python .agents/skills/sui-bill-converter/scripts/cli.py unfreeze --months 2026-05,2026-06 --db data/sui_ledger.db
 
 # 3. 正式导入前后三态批次锁定（PENDING_IMPORT -> PENDING_VERIFY -> VERIFIED）
 python .agents/skills/sui-bill-converter/scripts/cli.py mark-submitting --batch-id 3 --db data/sui_ledger.db

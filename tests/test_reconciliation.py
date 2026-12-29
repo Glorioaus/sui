@@ -466,6 +466,116 @@ class TestReconciliation(unittest.TestCase):
                 self.assertEqual(new_bank_rf, "NEEDS_REVIEW")
                 self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE export_status='PENDING'").fetchone()[0], 0)
 
+    def test_v24_closed_refund_star_poid_installment_and_offset(self):
+        """覆盖交易关闭父单退款、购物金*后缀、分期对冲、信用卡商户合并退款、余额宝转出与跨卡OFFSET_GROUP。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "t.db")
+            with LedgerStore(db) as store:
+                self._ingest(
+                    store, "ccb", "建行信用卡", "ccb_credit",
+                    [StatementPeriod("2026-05-01", "2026-05-31", "2026-05")],
+                    [
+                        RawRecord(1, "ccb_credit", "建行信用卡", "2026-05-10", direction="OUT", amount_cents=6000, raw_sign=1, card_last4="0001", product_desc="支付宝-商户M"),
+                        RawRecord(2, "ccb_credit", "建行信用卡", "2026-05-10", direction="IN", amount_cents=6000, raw_sign=-1, card_last4="0001", product_desc="支付宝-支付宝-消费"),
+                        RawRecord(3, "ccb_credit", "建行信用卡", "2026-05-12", direction="OUT", amount_cents=50000, raw_sign=1, card_last4="0001", product_desc="支付宝-购物金商户"),
+                        RawRecord(4, "ccb_credit", "建行信用卡", "2026-05-12", direction="IN", amount_cents=45000, raw_sign=-1, card_last4="0001", product_desc="支付宝-购物金商户"),
+                    ],
+                )
+                self._ingest(
+                    store, "ali", "余额宝", "alipay",
+                    [StatementPeriod("2026-05-01", "2026-05-31")],
+                    [
+                        RawRecord(1, "alipay", "余额宝", "2026-05-10", direction="OUT", amount_cents=6000, raw_sign=-1, order_id="CL1", card_last4="0001", payment_method="建设银行信用卡(0001)", raw_status="交易关闭", counterparty="店铺M"),
+                        RawRecord(2, "alipay", "余额宝", "2026-05-10", direction="NEUTRAL", amount_cents=6000, raw_sign=1, order_id="CL1_R", parent_order_id="CL1", card_last4="0001", payment_method="建设银行信用卡(0001)", raw_status="退款成功", raw_category="退款"),
+                        RawRecord(3, "alipay", "余额宝", "2026-05-12", direction="OUT", amount_cents=50000, raw_sign=-1, order_id="SC1", card_last4="0001", payment_method="建设银行信用卡(0001)", raw_status="交易成功", counterparty="购物金"),
+                        RawRecord(4, "alipay", "余额宝", "2026-05-12", direction="NEUTRAL", amount_cents=45000, raw_sign=1, order_id="SC1*sub_R", parent_order_id="SC1*sub", card_last4="0001", payment_method="建设银行信用卡(0001)", raw_status="退款成功", raw_category="退款"),
+                        RawRecord(5, "alipay", "余额宝", "2026-05-15", direction="NEUTRAL", amount_cents=1200, raw_sign=0, order_id="WD1", payment_method="农业银行储蓄卡(0002)", raw_status="交易成功", raw_category="投资理财", product_desc="余额宝-转出到银行卡"),
+                    ],
+                )
+                self._ingest(
+                    store, "abc", "农业银行", "abc_debit",
+                    [StatementPeriod("2026-05-01", "2026-05-31")],
+                    [
+                        RawRecord(1, "abc_debit", "农业银行", "2026-05-15", direction="IN", amount_cents=1200, raw_sign=1, product_desc="银联入账 支付宝"),
+                        RawRecord(2, "abc_debit", "农业银行", "2026-05-18", direction="IN", amount_cents=10200, raw_sign=1, product_desc="费用报销"),
+                        RawRecord(3, "abc_debit", "农业银行", "2026-05-20", direction="IN", amount_cents=50000, raw_sign=1, product_desc="张颖转入"),
+                        RawRecord(4, "abc_debit", "农业银行", "2026-05-22", direction="IN", amount_cents=10000, raw_sign=1, product_desc="其他 股权抛售款"),
+                    ],
+                )
+                self._ingest(
+                    store, "cmb_c", "招商信用卡", "cmb_credit",
+                    [StatementPeriod("2026-05-01", "2026-05-31", "2026-05")],
+                    [
+                        RawRecord(1, "cmb_credit", "招商信用卡", "2026-05-16", direction="OUT", amount_cents=6968, raw_sign=1, product_desc="云闪付-京东平台商户"),
+                        RawRecord(2, "cmb_credit", "招商信用卡", "2026-05-17", direction="IN", amount_cents=100, raw_sign=-1, product_desc="京东平台商户"),
+                        RawRecord(3, "cmb_credit", "招商信用卡", "2026-05-17", direction="IN", amount_cents=6868, raw_sign=-1, product_desc="京东平台商户"),
+                    ],
+                )
+                self._ingest(
+                    store, "citic", "中信信用卡", "citic_credit",
+                    [StatementPeriod("2026-05-01", "2026-05-31", "2026-05")],
+                    [
+                        RawRecord(1, "citic_credit", "中信信用卡", "2026-05-18", direction="OUT", amount_cents=10000, raw_sign=1, product_desc="网银在线-智谱"),
+                        RawRecord(2, "citic_credit", "中信信用卡", "2026-05-19", direction="OUT", amount_cents=20000, raw_sign=1, product_desc="网银在线-某店"),
+                        RawRecord(3, "citic_credit", "中信信用卡", "2026-05-19", direction="OUT", amount_cents=20000, raw_sign=1, product_desc="分期退货-银联"),
+                        RawRecord(4, "citic_credit", "中信信用卡", "2026-05-19", direction="IN", amount_cents=20000, raw_sign=-1, product_desc="转分期-银联分3期"),
+                    ],
+                )
+                # 写入跨卡 OFFSET_GROUP（含红包结余 2.00 元）和 TRANSFER_EVENT
+                abc_reimb = store.conn.execute("SELECT id FROM business_events WHERE product_desc='费用报销'").fetchone()[0]
+                abc_fam = store.conn.execute("SELECT id FROM business_events WHERE product_desc='张颖转入'").fetchone()[0]
+                citic_zp = store.conn.execute("SELECT id FROM business_events WHERE product_desc='网银在线-智谱'").fetchone()[0]
+                with store.conn:
+                    store.conn.execute(
+                        "INSERT INTO review_decisions (decision_key, decision_type, payload_json, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                        ("off1", "OFFSET_GROUP", json.dumps({"in_event_ids": [abc_reimb], "out_event_ids": [citic_zp], "bridge_account": "应收款项", "remainder_category_l1": "其他收入", "remainder_category_l2": "抢红包"}), "代垫报销", "2026-05-31T00:00:00Z"),
+                    )
+                    store.conn.execute(
+                        "INSERT INTO review_decisions (decision_key, decision_type, payload_json, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                        ("tr1", "TRANSFER_EVENT", json.dumps({"event_id": abc_fam, "counter_account": "家庭支援"}), "家庭转入", "2026-05-31T00:00:00Z"),
+                    )
+
+                rep = Reconciler(store).run()
+                self.assertEqual(rep["unprocessed"], 0)
+                # 建行仅剩购物金净支出 50.00 元
+                ccb_exps = store.conn.execute("SELECT amount_cents FROM ledger_entries WHERE account_from='建行信用卡' AND entry_type='支出'").fetchall()
+                self.assertEqual([r[0] for r in ccb_exps], [5000])
+                # 招商信用卡多笔合并退款完全冲抵 69.68
+                self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE account_from='招商信用卡'").fetchone()[0], 0)
+                # 中信分期退货与转分期对冲，保留 1 笔真实消费 200.00
+                citic_exps = store.conn.execute("SELECT amount_cents FROM ledger_entries WHERE account_from='中信信用卡' AND entry_type='支出'").fetchall()
+                self.assertEqual([r[0] for r in citic_exps], [20000])
+                # 余额宝转出到卡记转账 余额宝 -> 农业银行
+                wd_tr = store.conn.execute("SELECT COUNT(*) FROM ledger_entries WHERE entry_type='转账' AND account_from='余额宝' AND account_to='农业银行' AND amount_cents=1200").fetchone()[0]
+                self.assertEqual(wd_tr, 1)
+                # 股权抛售款归入 职业收入/投资收入（不得误命中 张颖转入/其他）
+                eq = store.conn.execute("SELECT category_l1, category_l2 FROM ledger_entries WHERE primary_event_id=(SELECT id FROM business_events WHERE product_desc='其他 股权抛售款')").fetchone()
+                self.assertEqual((eq[0], eq[1]), ("职业收入", "投资收入"))
+                # 应收款项严格归零，红包差额 2.00 计入 其他收入/抢红包
+                rec_bal = store.conn.execute("SELECT SUM(CASE WHEN account_to='应收款项' THEN amount_cents ELSE 0 END) - SUM(CASE WHEN account_from='应收款项' THEN amount_cents ELSE 0 END) FROM ledger_entries").fetchone()[0]
+                self.assertEqual(rec_bal, 0)
+                rem = store.conn.execute("SELECT category_l1, category_l2, amount_cents FROM ledger_entries WHERE entry_type='收入' AND amount_cents=200").fetchone()
+                self.assertEqual((rem[0], rem[1], rem[2]), ("其他收入", "抢红包", 200))
+
+    def test_classifier_guards_against_taocan_and_generic_other(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "t.db")
+            with LedgerStore(db) as store:
+                from classifier import Classifier
+                clf = Classifier(store.conn)
+                self.assertEqual(
+                    clf.classify({"raw_category": "转账", "counterparty": "AI订阅服务", "product_desc": "codex pro套餐"}, is_income=False)[:2],
+                    ("休闲娱乐", "会员"),
+                )
+                self.assertEqual(
+                    clf.classify({"raw_category": "其他", "counterparty": "某商户", "product_desc": "其他活动入账"}, is_income=True)[:2],
+                    ("其他收入", "意外来钱"),
+                )
+                self.assertEqual(
+                    clf.classify({"raw_category": "返现", "counterparty": "银行", "product_desc": "1元立返金"}, is_income=True)[:2],
+                    ("其他收入", "抢红包"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
