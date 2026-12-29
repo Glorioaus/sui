@@ -1563,6 +1563,8 @@ class Reconciler:
             for e in events:
                 if e["id"] in used_ids or e["account_name"] not in DEBIT_ACCOUNTS:
                     continue
+                if e["id"] in classify_overrides and classify_overrides[e["id"]][3]:
+                    continue
                 cat = (e["raw_category"] or "").strip()
                 desc = (e["product_desc"] or "").strip()
                 entry_pair = None
